@@ -1,0 +1,22 @@
+# 依赖与构建产物：镜像内会重新安装 / 构建
+**/node_modules
+**/dist
+**/.expo
+**/*.log
+
+# 数据目录：含 token.txt、secret.key、邮件库与附件，绝不能进镜像
+**/data
+**/.env
+**/.env.*
+
+# 旧的 Web 产物：镜像使用 Expo 现场构建的版本
+server/web
+
+# 与镜像无关的文件
+desktop
+release
+.git
+.gitignore
+.workbuddy
+README.md
+*.md

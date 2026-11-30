@@ -1,0 +1,12 @@
+{
+  "name": "grgzt-mail-assistant",
+  "version": "0.1.0",
+  "private": true,
+  "description": "个人工作助理 - 邮件聚合（M1：后端同步引擎 + API）",
+  "scripts": {
+    "dev:server": "npm --prefix server run dev",
+    "build:server": "npm --prefix server run build",
+    "start:server": "npm --prefix server run start",
+    "dev:app": "npm --prefix app start"
+  }
+}

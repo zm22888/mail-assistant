@@ -1,0 +1,40 @@
+{
+  "name": "mail-assistant-desktop",
+  "version": "0.1.0",
+  "private": true,
+  "description": "邮件助理桌面端（Electron 壳，加载 Expo Web 产物）",
+  "main": "main.js",
+  "scripts": {
+    "sync:web": "node scripts/sync-web.mjs",
+    "start": "npm run sync:web && electron .",
+    "dist": "npm run sync:web && electron-builder --win"
+  },
+  "build": {
+    "appId": "com.grgzt.mailassistant",
+    "productName": "MailAssistant",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "main.js",
+      "assets/**/*",
+      "web/**/*"
+    ],
+    "win": {
+      "target": [
+        "nsis"
+      ],
+      "icon": "assets/icon.png"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "shortcutName": "邮件助理"
+    }
+  },
+  "devDependencies": {
+    "electron": "^45.3.3",
+    "electron-builder": "^26.18.0"
+  }
+}

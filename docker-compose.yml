@@ -1,0 +1,36 @@
+services:
+  mail-assistant:
+    build:
+      context: .
+      args:
+        NPM_REGISTRY: ${NPM_REGISTRY:-https://registry.npmmirror.com}
+        # GitHub 下不动 better-sqlite3 预编译包时设 1，改为容器内现场编译
+        BUILD_SQLITE_FROM_SOURCE: ${BUILD_SQLITE_FROM_SOURCE:-}
+    image: ${MAIL_ASSISTANT_IMAGE:-mail-assistant:latest}
+    container_name: ${MAIL_ASSISTANT_CONTAINER:-mail-assistant}
+    ports:
+      # NAS 上端口被占用就设 HOST_PORT，容器内固定 3000
+      - "${HOST_PORT:-3000}:3000"
+    volumes:
+      # SQLite 数据库、token、加密密钥、附件都落在宿主目录，容器升级不丢数据
+      - "${MAIL_ASSISTANT_DATA_DIR:-./data}:/app/data"
+    environment:
+      - APP_TOKEN=${APP_TOKEN:-}
+      - ENCRYPTION_KEY=${ENCRYPTION_KEY:-}
+      - SYNC_INTERVAL_MIN=${SYNC_INTERVAL_MIN:-5}
+      # 单次同步最多对齐多少封邮件的已读/星标，超过则只对齐最新 N 封
+      - SYNC_FLAGS_MAX=${SYNC_FLAGS_MAX:-2000}
+      # POP3 单轮最多拉取多少封（POP3 只能逐封取信头，大邮箱需分轮补齐）
+      - POP_FETCH_BATCH=${POP_FETCH_BATCH:-500}
+      # 每轮同步预取多少封正文，供全文搜索覆盖；设 0 关闭
+      - BODY_PREFETCH_PER_SYNC=${BODY_PREFETCH_PER_SYNC:-20}
+      - TZ=${TZ:-Asia/Shanghai}
+    restart: unless-stopped
+    # node 收到 SIGTERM 会停下正在跑的同步，给 20 秒收尾
+    stop_grace_period: 20s
+    logging:
+      # 防止长期运行把宿主磁盘写满
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

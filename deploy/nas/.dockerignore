@@ -1,0 +1,9 @@
+data
+**/data
+.env
+.env.*
+**/.env
+**/.env.*
+**/node_modules
+*.tar.gz
+*.zip
