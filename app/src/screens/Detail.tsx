@@ -22,7 +22,9 @@ export default function Detail({
   onReply,
   onReplyAll,
   onForward,
+  onArchived,
   onDeleted,
+  onLoaded,
 }: {
   api: Api;
   messageId: string;
@@ -37,8 +39,12 @@ export default function Detail({
   /** 全部回复：收件人有多个或带抄送时才显示 */
   onReplyAll?: (m: MessageDetail) => void;
   onForward?: (m: MessageDetail) => void;
+  /** 归档成功后通知上层更新列表与选中项 */
+  onArchived?: (id: string) => void;
   /** 删除成功（已移到服务器垃圾箱）后通知上层关掉阅读栏并刷新列表 */
   onDeleted?: (id: string) => void;
+  /** 正文加载完成后通知上层，供桌面快捷键回复/转发使用 */
+  onLoaded?: (m: MessageDetail | null) => void;
 }) {
   const [msg, setMsg] = useState<MessageDetail | null>(null);
   const [loading, setLoading] = useState(true);
@@ -49,6 +55,8 @@ export default function Detail({
   /** 用 ref 持有回调：避免父组件每次渲染都让 load 身份变化，导致重复拉取正文 */
   const updatedRef = useRef(onUpdated);
   updatedRef.current = onUpdated;
+  const loadedRef = useRef(onLoaded);
+  loadedRef.current = onLoaded;
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -56,10 +64,13 @@ export default function Detail({
     try {
       const m = await api.message(messageId);
       setMsg(m);
+      loadedRef.current?.(m);
       if (!m.seen) {
         try {
           await api.patchMessage(m.id, { seen: true });
-          setMsg({ ...m, seen: true });
+          const seenMsg = { ...m, seen: true };
+          setMsg(seenMsg);
+          loadedRef.current?.(seenMsg);
           updatedRef.current?.({ seen: true });
         } catch {
           /* 标记已读失败不影响阅读 */
@@ -67,6 +78,7 @@ export default function Detail({
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
+      loadedRef.current?.(null);
     } finally {
       setLoading(false);
     }
@@ -74,7 +86,11 @@ export default function Detail({
 
   useEffect(() => {
     setMsg(null);
+    loadedRef.current?.(null);
     void load();
+    return () => {
+      loadedRef.current?.(null);
+    };
   }, [load]);
 
   async function toggleStar() {
@@ -91,23 +107,43 @@ export default function Detail({
     }
   }
 
-  async function markUnread() {
+  async function toggleSeen() {
     if (!msg) return;
-    setMsg({ ...msg, seen: false });
-    onUpdated?.({ seen: false });
+    const next = !msg.seen;
+    setMsg({ ...msg, seen: next });
+    onUpdated?.({ seen: next });
     try {
-      await api.patchMessage(msg.id, { seen: false });
+      await api.patchMessage(msg.id, { seen: next });
     } catch {
-      setMsg((cur) => (cur ? { ...cur, seen: true } : cur));
-      onUpdated?.({ seen: true });
+      setMsg((cur) => (cur ? { ...cur, seen: !next } : cur));
+      onUpdated?.({ seen: !next });
     }
   }
 
   const [deleting, setDeleting] = useState(false);
+  const [archiving, setArchiving] = useState(false);
+
+  /** 归档一封：服务器上移到归档文件夹，成功后通知上层 */
+  async function archiveMessage() {
+    if (!msg || archiving || deleting) return;
+    setArchiving(true);
+    try {
+      const r = await api.archiveMessage(msg.id);
+      if (!r.ok && r.warning) {
+        setError(r.warning);
+        return;
+      }
+      onArchived?.(msg.id);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setArchiving(false);
+    }
+  }
 
   /** 删一封：服务器上移到垃圾箱，成功后让上层收掉阅读栏 */
   async function removeMessage() {
-    if (!msg || deleting) return;
+    if (!msg || deleting || archiving) return;
     setDeleting(true);
     try {
       await api.deleteMessage(msg.id);
@@ -179,12 +215,12 @@ export default function Detail({
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={msg.seen ? '标记为未读' : '标记为已读'}
-              onPress={() => void markUnread()}
+              onPress={() => void toggleSeen()}
               style={styles.actionBtn}
             >
               <Icon name="unread" size={16} color={msg.seen ? colors.sub : colors.accent} />
               <Text style={[styles.actionText, !msg.seen && { color: colors.accent }]}>
-                {msg.seen ? '标为未读' : '未读'}
+                {msg.seen ? '标为未读' : '标为已读'}
               </Text>
             </Pressable>
             <Pressable
@@ -198,11 +234,23 @@ export default function Detail({
                 {msg.starred ? '已星标' : '星标'}
               </Text>
             </Pressable>
+            {onArchived && !msg.draft ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="归档邮件"
+                disabled={archiving || deleting}
+                onPress={() => void archiveMessage()}
+                style={[styles.actionBtn, archiving && { opacity: 0.5 }]}
+              >
+                <Icon name="archive" size={16} color={colors.sub} />
+                <Text style={styles.actionText}>{archiving ? '归档中' : '归档'}</Text>
+              </Pressable>
+            ) : null}
             {onDeleted && !msg.draft ? (
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel="删除邮件"
-                disabled={deleting}
+                disabled={deleting || archiving}
                 onPress={() => void removeMessage()}
                 style={[styles.actionBtn, deleting && { opacity: 0.5 }]}
               >

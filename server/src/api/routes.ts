@@ -22,7 +22,15 @@ import {
   folderDelimiter,
 } from '../imap/client';
 import { testPop3Connection } from '../pop3/client';
-import { accountServerConfig } from '../mail/account';
+import { resolveAccountServerConfig } from '../mail/account';
+import {
+  ensureMicrosoftAccessToken,
+  OAuthError,
+  oauthTokenColumns,
+  pollMicrosoftDeviceCode,
+  startMicrosoftDeviceCode,
+  type MicrosoftDeviceFlowStartInput,
+} from '../mail/oauth';
 import { normalizeProtocol } from '../mail/types';
 import type { MailProtocol, MailServerConfig } from '../mail/types';
 import { loadMessageBody } from '../mail/body';
@@ -41,6 +49,14 @@ import { readStagedAttachment, outboxDir, saveSentCopy, submitComposedMail, safe
 import { attachmentUploadIds, draftSend, sendStatus } from '../mail/send-state';
 import { beforeDateCursor, decodeDateCursor, encodeDateCursor, FIRST_PAGE } from './pagination';
 import { continueSearchPages, startSearchPages } from './search-pages';
+import {
+  clearAccountNotifyLog,
+  getLatestNotifyEvent,
+  getNotificationSettings,
+  saveNotificationSettings,
+  sendTestNotification,
+  type NotificationSettings,
+} from '../notify/dispatcher';
 import fsPromises from 'node:fs/promises';
 
 export const api = new Hono();
@@ -72,6 +88,8 @@ interface AccountInput {
   fromAddr?: string;
   /** 邮件签名（纯文本）。传空串/null 表示清掉这个账号的签名 */
   signature?: string | null;
+  /** 手动指定的归档文件夹 ID；传空串/null 恢复自动识别 */
+  archiveFolderId?: string | null;
   /** 连接测试时是否顺带验 SMTP（默认验；前端可传 false 只测收信） */
   testSmtp?: boolean;
   /**
@@ -155,8 +173,16 @@ function resolveSmtpInput(body: AccountInput, username: string, imapHost: string
 }
 
 function serializeAccount(r: AccountRow) {
-  const { passwordEnc: _pw, syncFailureCount: _syncFailureCount, ...rest } = r;
+  const {
+    passwordEnc: _pw,
+    oauthAccessTokenEnc: _oat,
+    oauthRefreshTokenEnc: _ort,
+    syncFailureCount: _syncFailureCount,
+    ...rest
+  } = r;
   void _pw;
+  void _oat;
+  void _ort;
   void _syncFailureCount;
   const unread = db
     .select({ n: sql<number>`count(*)` })
@@ -166,6 +192,7 @@ function serializeAccount(r: AccountRow) {
   const fromAddrGuess = guessFromAddr(r.username, r.host);
   return {
     ...rest,
+    hasRefreshToken: Boolean(r.oauthRefreshTokenEnc),
     unread: Number(unread?.n ?? 0),
     canSend: !!r.smtpHost,
     // 没配发信时给前端一个「按域名推断」的建议值，用户点开就能直接保存
@@ -389,7 +416,8 @@ api.post('/accounts/import', async (c) => {
 
   for (const a of parsed.accounts) {
     const key = transferKey(a);
-    if (!a.password) {
+    const isOAuth = a.authType === 'oauth_microsoft';
+    if (!isOAuth && !a.password) {
       failed.push({ name: a.name, reason: '这份配置里没有授权码，请导入后到设置里补填' });
       continue;
     }
@@ -400,6 +428,14 @@ api.post('/accounts/import', async (c) => {
     seen.add(key);
     try {
       const hit = byKey.get(key);
+      const credFields = isOAuth
+        ? {
+            passwordEnc: '',
+            oauthAccessTokenEnc: null,
+            oauthRefreshTokenEnc: a.oauthRefreshToken ? encryptSecret(a.oauthRefreshToken) : null,
+            oauthExpiresAt: null,
+          }
+        : { passwordEnc: encryptSecret(a.password) };
       if (hit) {
         if (mode === 'skip') {
           skipped.push({ name: a.name, reason: '本机已有同一账号，已跳过' });
@@ -408,7 +444,7 @@ api.post('/accounts/import', async (c) => {
         db.update(accounts)
           .set({
             ...insertValuesOf(a),
-            passwordEnc: encryptSecret(a.password),
+            ...credFields,
           })
           .where(eq(accounts.id, hit.id))
           .run();
@@ -420,7 +456,7 @@ api.post('/accounts/import', async (c) => {
           .values({
             id,
             ...insertValuesOf(a),
-            passwordEnc: encryptSecret(a.password),
+            ...credFields,
             status: 'pending',
             createdAt: Date.now(),
           })
@@ -484,6 +520,16 @@ api.patch('/accounts/:id', async (c) => {
   if (body.smtpServername !== undefined) patch.smtpServername = String(body.smtpServername).trim() || null;
   // 签名：显式传了就整体替换（空串/null = 清掉），方便前端只发这一个字段
   if (body.signature !== undefined) patch.signature = sanitizeSignature(body.signature);
+  if (body.archiveFolderId !== undefined) {
+    const fid = body.archiveFolderId ? String(body.archiveFolderId).trim() : '';
+    if (!fid) {
+      patch.archiveFolderId = null;
+    } else {
+      const target = db.select().from(folders).where(and(eq(folders.id, fid), eq(folders.accountId, id))).get();
+      if (!target) return c.json({ error: '指定的归档文件夹不存在' }, 400);
+      patch.archiveFolderId = target.id;
+    }
+  }
   if (body.password) patch.passwordEnc = encryptSecret(normalizeAuthSecret(String(body.password), row.host));
   if (
     body.smtpHost !== undefined ||
@@ -526,10 +572,20 @@ api.post('/accounts/:id/smtp-test', async (c) => {
     body.smtpSecure !== undefined ? !!body.smtpSecure : (row.smtpSecure ?? normalizeSmtpPort(port, undefined).secure);
   const username = (body.smtpUsername || row.smtpUsername || row.username).trim();
   const servername = (body.smtpServername !== undefined ? String(body.smtpServername).trim() : row.smtpServername) || null;
-  const password = normalizeAuthSecret(
-    body.password ? String(body.password) : decryptSecret(row.passwordEnc),
-    servername || host,
-  );
+  let password = '';
+  let accessToken: string | undefined;
+  try {
+    if (row.authType === 'oauth_microsoft') {
+      accessToken = await ensureMicrosoftAccessToken(row);
+    } else {
+      password = normalizeAuthSecret(
+        body.password ? String(body.password) : decryptSecret(row.passwordEnc),
+        servername || host,
+      );
+    }
+  } catch (err) {
+    return c.json({ ok: false, host, port, secure, username, error: errMsg(err) });
+  }
   try {
     const tried = await verifySmtp({
       host,
@@ -537,8 +593,10 @@ api.post('/accounts/:id/smtp-test', async (c) => {
       secure,
       username,
       password,
+      accessToken,
       acceptInvalidTls: row.acceptInvalidTls,
       servername,
+      requireTls: process.env.SMTP_REQUIRE_TLS === '0' ? false : undefined,
     });
     return c.json({ ok: true, host: tried.host, port: tried.port, secure: tried.secure, fellBack: tried.fellBack, username });
   } catch (err) {
@@ -562,6 +620,7 @@ api.delete('/accounts/:id', (c) => {
   syncManager.stopOne(id);
   // 邮件 + 附件（记录与磁盘文件）一并清理，再删文件夹与账号
   purgeAccountMessages(id);
+  clearAccountNotifyLog(id);
   db.delete(folders).where(eq(folders.accountId, id)).run();
   db.delete(accounts).where(eq(accounts.id, id)).run();
   return c.json({ ok: true });
@@ -623,7 +682,7 @@ api.post('/folders', async (c) => {
 
   let fullPath = name;
   try {
-    await withClient(accountServerConfig(acc), async (client) => {
+    await withClient(await resolveAccountServerConfig(acc), async (client) => {
       const delim = parent?.delimiter || (await folderDelimiter(client));
       fullPath = parent ? `${parent.path}${delim}${name}` : name;
       const dup = db
@@ -681,7 +740,7 @@ api.patch('/folders/:id', async (c) => {
   if (newPath === folder.path) return c.json({ error: '新名称与原名相同' }, 400);
 
   try {
-    await withClient(accountServerConfig(acc), (client) => renameMailbox(client, folder.path, newPath));
+    await withClient(await resolveAccountServerConfig(acc), (client) => renameMailbox(client, folder.path, newPath));
   } catch (err) {
     return c.json({ error: `重命名失败：${describeConnectError(err, acc.host)}` }, 502);
   }
@@ -708,7 +767,7 @@ api.delete('/folders/:id', async (c) => {
   if (normalizeProtocol(acc.protocol) !== 'imap') return c.json({ error: 'POP3 账号不支持文件夹' }, 400);
 
   try {
-    await withClient(accountServerConfig(acc), (client) => deleteMailbox(client, folder.path));
+    await withClient(await resolveAccountServerConfig(acc), (client) => deleteMailbox(client, folder.path));
   } catch (err) {
     return c.json({ error: `删除文件夹失败：${describeConnectError(err, acc.host)}` }, 502);
   }
@@ -723,6 +782,9 @@ api.delete('/folders/:id', async (c) => {
   for (const f of doomed) {
     purgeFolderMessages(f.id);
     db.delete(folders).where(eq(folders.id, f.id)).run();
+  }
+  if (acc.archiveFolderId && doomed.some((f) => f.id === acc.archiveFolderId)) {
+    db.update(accounts).set({ archiveFolderId: null }).where(eq(accounts.id, acc.id)).run();
   }
   return c.json({ ok: true, removed: doomed.length });
 });
@@ -791,7 +853,10 @@ api.get('/messages', (c) => {
   if (q.folderId) conds.push(eq(messages.folderId, q.folderId));
   if (view === 'inbox') {
     conds.push(
-      sql`${messages.folderId} NOT IN (SELECT id FROM folders WHERE lower(coalesce(special_use,'')) IN ('\\sent','\\drafts','\\trash','\\junk','\\spam'))`,
+      sql`${messages.folderId} NOT IN (SELECT id FROM folders WHERE lower(coalesce(special_use,'')) IN ('\\sent','\\drafts','\\trash','\\junk','\\spam','\\archive','\\all'))`,
+    );
+    conds.push(
+      sql`${messages.folderId} NOT IN (SELECT archive_folder_id FROM accounts WHERE archive_folder_id IS NOT NULL)`,
     );
   } else if (view === 'sent') {
     conds.push(sql`${messages.folderId} IN (SELECT id FROM folders WHERE lower(coalesce(special_use,'')) LIKE '%sent%')`);
@@ -859,7 +924,7 @@ api.patch('/messages/:id', async (c) => {
     const folder = db.select().from(folders).where(eq(folders.id, msg.folderId)).get();
     const acc = db.select().from(accounts).where(eq(accounts.id, msg.accountId)).get();
     if (folder && acc && normalizeProtocol(acc.protocol) === 'imap') {
-      await withClient(accountServerConfig(acc), (client) => setImapFlags(client, folder.path, msg.uid, patch));
+      await withClient(await resolveAccountServerConfig(acc), (client) => setImapFlags(client, folder.path, msg.uid, patch));
     }
   } catch (err) {
     warning = `本地状态已更新，但同步到服务器失败: ${errMsg(err)}`;
@@ -868,11 +933,30 @@ api.patch('/messages/:id', async (c) => {
   return c.json({ message: serializeMessage(fresh), ...(warning ? { warning } : {}) });
 });
 
+/** 解析账号的归档目标文件夹：优先手动指定，其次 \Archive，再匹配 Archive/归档，Gmail 兜底 \All */
+function resolveArchiveFolder(acc: AccountRow, all: { id: string; path: string; name: string; specialUse: string | null }[]) {
+  if (acc.archiveFolderId) {
+    const manual = all.find((f) => f.id === acc.archiveFolderId);
+    if (manual) return manual;
+  }
+  const byUse = all.find((f) => /(^|\\)archive$/i.test((f.specialUse || '').trim()));
+  if (byUse) return byUse;
+  const byName = all.find(
+    (f) => /(^|[/.])(archive|archived|归档)$/i.test(f.path.trim()) || /^(archive|archived|归档)$/i.test(f.name.trim()),
+  );
+  if (byName) return byName;
+  if (/(^|\.)gmail\.com$/i.test((acc.imapServername || acc.host).trim())) {
+    const allMail = all.find((f) => /(^|\\)all$/i.test((f.specialUse || '').trim()));
+    if (allMail) return allMail;
+  }
+  return undefined;
+}
+
 /**
- * 批量操作：标记已读/未读、加/取消星标、移到垃圾箱、移动到指定文件夹。
+ * 批量操作：标记已读/未读、加/取消星标、归档、移到垃圾箱、移动到指定文件夹。
  *
  * 本地先改，再尽力回传服务器：几百封邮件只发一条 STORE/MOVE 命令。
- * POP3 账号只做本地标记（这个助理不动远端邮件），移动/删除直接告知不支持。
+ * POP3 账号只做本地标记（这个助理不动远端邮件），归档/移动/删除直接告知不支持。
  */
 api.post('/messages/batch', async (c) => {
   const body = await c.req
@@ -881,8 +965,8 @@ api.post('/messages/batch', async (c) => {
   const ids = (body?.ids ?? []).filter((x) => typeof x === 'string' && x);
   const action = String(body?.action || '');
   if (ids.length === 0) return c.json({ error: '需要提供 ids' }, 400);
-  if (!['seen', 'unseen', 'star', 'unstar', 'trash', 'move'].includes(action)) {
-    return c.json({ error: 'action 只支持 seen / unseen / star / unstar / trash / move' }, 400);
+  if (!['seen', 'unseen', 'star', 'unstar', 'trash', 'archive', 'move'].includes(action)) {
+    return c.json({ error: 'action 只支持 seen / unseen / star / unstar / trash / archive / move' }, 400);
   }
 
   // 草稿不是 messages 表里的行，单独处理（只能删）
@@ -930,7 +1014,7 @@ api.post('/messages/batch', async (c) => {
       const folder = folderOf(g.folderId);
       if (!acc || !folder || normalizeProtocol(acc.protocol) !== 'imap') continue;
       try {
-        await withClient(accountServerConfig(acc), (client) => setImapFlagsMany(client, folder.path, g.uids, patch));
+        await withClient(await resolveAccountServerConfig(acc), (client) => setImapFlagsMany(client, folder.path, g.uids, patch));
         synced += g.uids.length;
       } catch (err) {
         failed.push(`${folder.name}：${errMsg(err)}`);
@@ -946,7 +1030,7 @@ api.post('/messages/batch', async (c) => {
     });
   }
 
-  // ---------- 删除 / 移动：目标是垃圾箱或指定文件夹 ----------
+  // ---------- 删除 / 归档 / 移动：目标是垃圾箱、归档或指定文件夹 ----------
   const byAccount = new Map<string, MessageRow[]>();
   for (const r of rows) {
     const list = byAccount.get(r.accountId) ?? [];
@@ -960,16 +1044,24 @@ api.post('/messages/batch', async (c) => {
     const acc = accOf(accId);
     if (!acc) continue;
     if (normalizeProtocol(acc.protocol) !== 'imap') {
-      failures.push(`${acc.name} 是 POP3 账号，不支持移动或删除服务器邮件`);
+      failures.push(`${acc.name} 是 POP3 账号，不支持归档、移动或删除服务器邮件`);
       continue;
     }
     const all = foldersOf(accId);
     const target =
       action === 'move'
         ? all.find((f) => f.id === body?.folderId)
-        : all.find((f) => /(^|\\)trash$/i.test((f.specialUse || '').trim())) || all.find((f) => /trash|已删除|垃圾/i.test(f.path));
+        : action === 'archive'
+          ? resolveArchiveFolder(acc, all)
+          : all.find((f) => /(^|\\)trash$/i.test((f.specialUse || '').trim())) || all.find((f) => /trash|已删除|垃圾/i.test(f.path));
     if (!target) {
-      failures.push(action === 'move' ? `${acc.name} 没有找到目标文件夹` : `${acc.name} 没有垃圾箱文件夹，无法删除`);
+      failures.push(
+        action === 'move'
+          ? `${acc.name} 没有找到目标文件夹`
+          : action === 'archive'
+            ? `${acc.name} 没有找到归档文件夹，请在「设置 → 邮箱账号」指定归档目录或先新建「归档」文件夹`
+            : `${acc.name} 没有垃圾箱文件夹，无法删除`,
+      );
       continue;
     }
     // 已经在目标文件夹里的邮件不用动
@@ -981,7 +1073,7 @@ api.post('/messages/batch', async (c) => {
       byFolder.set(r.folderId, u);
     }
     try {
-      await withClient(accountServerConfig(acc), async (client) => {
+      await withClient(await resolveAccountServerConfig(acc), async (client) => {
         for (const [folderId, uids] of byFolder) {
           const folder = folderOf(folderId);
           if (!folder) continue;
@@ -1024,7 +1116,7 @@ api.delete('/messages/:id', async (c) => {
   if (!folder) return c.json({ error: '邮件所属文件夹不存在' }, 404);
   if (folder.id === trash.id) return c.json({ ok: true, already: true });
   try {
-    await withClient(accountServerConfig(acc), (client) => moveImapMessages(client, folder.path, [msg.uid], trash.path));
+    await withClient(await resolveAccountServerConfig(acc), (client) => moveImapMessages(client, folder.path, [msg.uid], trash.path));
   } catch (err) {
     return c.json({ error: `删除失败：${describeConnectError(err, acc.host)}` }, 502);
   }
@@ -1429,6 +1521,189 @@ api.get('/contacts', (c) => {
     .filter((r) => !q || r.address.toLowerCase().includes(q) || (r.name || '').toLowerCase().includes(q))
     .slice(0, 30);
   return c.json({ items });
+});
+
+// ---------- Outlook OAuth2 设备码登录 ----------
+
+api.post('/oauth/microsoft/start', async (c) => {
+  const body = await c.req.json<Partial<MicrosoftDeviceFlowStartInput>>().catch(() => null);
+  if (!body || typeof body !== 'object') return c.json({ error: '请求体需要是 JSON' }, 400);
+  let input: MicrosoftDeviceFlowStartInput;
+  if (body.accountId) {
+    const existing = db.select().from(accounts).where(eq(accounts.id, body.accountId)).get();
+    if (!existing) return c.json({ error: '账号不存在' }, 404);
+    input = {
+      accountId: existing.id,
+      clientId: body.clientId || existing.oauthClientId || '',
+      tenant: body.tenant || existing.oauthTenant || undefined,
+      username: body.username || existing.username,
+      name: body.name || existing.name,
+      fromName: body.fromName ?? existing.fromName ?? undefined,
+      imapServername: body.imapServername ?? existing.imapServername ?? undefined,
+      smtpServername: body.smtpServername ?? existing.smtpServername ?? undefined,
+      host: body.host || existing.host,
+      port: body.port || existing.port,
+      secure: body.secure !== undefined ? body.secure : existing.secure,
+      acceptInvalidTls: body.acceptInvalidTls !== undefined ? body.acceptInvalidTls : existing.acceptInvalidTls,
+      smtpHost: body.smtpHost || existing.smtpHost || undefined,
+      smtpPort: body.smtpPort || existing.smtpPort || undefined,
+      smtpSecure: body.smtpSecure !== undefined ? body.smtpSecure : existing.smtpSecure ?? undefined,
+    };
+  } else {
+    input = {
+      clientId: String(body.clientId || ''),
+      tenant: body.tenant,
+      username: String(body.username || ''),
+      name: body.name,
+      fromName: body.fromName,
+      imapServername: body.imapServername,
+      smtpServername: body.smtpServername,
+      host: body.host,
+      port: body.port,
+      secure: body.secure,
+      acceptInvalidTls: body.acceptInvalidTls,
+      smtpHost: body.smtpHost,
+      smtpPort: body.smtpPort,
+      smtpSecure: body.smtpSecure,
+    };
+  }
+  try {
+    return c.json(await startMicrosoftDeviceCode(input));
+  } catch (err) {
+    const status = err instanceof OAuthError && err.kind === 'network' ? 502 : 400;
+    return c.json({ error: errMsg(err) }, status);
+  }
+});
+
+api.get('/oauth/microsoft/poll/:flowId', async (c) => {
+  const flowId = c.req.param('flowId');
+  try {
+    const result = await pollMicrosoftDeviceCode(flowId);
+    if (result.status !== 'authorized') return c.json(result);
+
+    const { session, tokens } = result;
+    const tokenCols = oauthTokenColumns(tokens);
+
+    // 重新授权已有账号
+    if (session.accountId) {
+      const existing = db.select().from(accounts).where(eq(accounts.id, session.accountId)).get();
+      if (!existing) return c.json({ status: 'failed', error: '目标账号已被删除' }, 404);
+      db.update(accounts)
+        .set({
+          authType: 'oauth_microsoft',
+          oauthClientId: session.clientId,
+          oauthTenant: session.tenant,
+          ...oauthTokenColumns(tokens, existing.oauthRefreshTokenEnc),
+          lastError: null,
+          syncErrorKind: null,
+          syncFailureCount: 0,
+        })
+        .where(eq(accounts.id, existing.id))
+        .run();
+      syncManager.retryAfterConfigChange(existing.id);
+      const fresh = db.select().from(accounts).where(eq(accounts.id, existing.id)).get()!;
+      return c.json({ status: 'authorized', account: serializeAccount(fresh) });
+    }
+
+    // 新增账号：先用拿到的 accessToken 测一次 IMAP 连接，避免填错邮箱地址
+    try {
+      await testConnection({
+        host: session.host,
+        port: session.port,
+        secure: session.secure,
+        acceptInvalidTls: session.acceptInvalidTls,
+        username: session.username,
+        password: '',
+        authType: 'oauth2',
+        accessToken: tokens.accessToken,
+        servername: session.imapServername,
+      });
+    } catch (err) {
+      return c.json(
+        { status: 'failed', error: `授权已通过，但 IMAP 连接测试失败（请核对邮箱地址是否与登录的微软账号一致）：${describeConnectError(err, session.host)}` },
+        400,
+      );
+    }
+
+    const id = crypto.randomUUID();
+    db.insert(accounts)
+      .values({
+        id,
+        name: session.name,
+        protocol: 'imap',
+        host: session.host,
+        port: session.port,
+        secure: session.secure,
+        acceptInvalidTls: session.acceptInvalidTls,
+        username: session.username,
+        passwordEnc: '',
+        authType: 'oauth_microsoft',
+        oauthClientId: session.clientId,
+        oauthTenant: session.tenant,
+        ...tokenCols,
+        smtpHost: session.smtpHost,
+        smtpPort: session.smtpPort,
+        smtpSecure: session.smtpSecure,
+        smtpUsername: null,
+        fromName: session.fromName,
+        fromAddr: session.username,
+        imapServername: session.imapServername,
+        smtpServername: session.smtpServername,
+        status: 'pending',
+        createdAt: Date.now(),
+      })
+      .run();
+
+    void syncManager.syncAccount(id).catch((err) => console.warn('[sync] OAuth 首次同步失败', err));
+    const created = db.select().from(accounts).where(eq(accounts.id, id)).get()!;
+    return c.json({ status: 'authorized', account: serializeAccount(created) }, 201);
+  } catch (err) {
+    return c.json({ status: 'failed', error: errMsg(err) }, 502);
+  }
+});
+
+// ---------- 通知推送设置与最新桌面事件 ----------
+
+api.get('/settings/notifications', (c) => c.json(getNotificationSettings()));
+
+api.patch('/settings/notifications', async (c) => {
+  const body = await c.req.json<Partial<NotificationSettings>>().catch(() => null);
+  if (!body || typeof body !== 'object') return c.json({ error: '请求体需要是 JSON' }, 400);
+  try {
+    return c.json(saveNotificationSettings(body));
+  } catch (err) {
+    return c.json({ error: errMsg(err) }, 400);
+  }
+});
+
+api.post('/settings/notifications/test', async (c) => {
+  const body = (await c.req.json<Partial<NotificationSettings>>().catch(() => ({}))) as Partial<NotificationSettings>;
+  try {
+    return c.json(await sendTestNotification(body));
+  } catch (err) {
+    return c.json({ ok: false, error: errMsg(err) }, 400);
+  }
+});
+
+api.get('/notifications/latest', (c) => {
+  const cfg = getNotificationSettings();
+  const unreadRow = db
+    .select({ n: sql<number>`count(*)` })
+    .from(messages)
+    .where(
+      and(
+        eq(messages.seen, false),
+        sql`${messages.folderId} NOT IN (SELECT id FROM folders WHERE lower(coalesce(special_use,'')) IN ('\\sent','\\drafts','\\trash','\\junk','\\spam','\\archive','\\all'))`,
+        sql`${messages.folderId} NOT IN (SELECT archive_folder_id FROM accounts WHERE archive_folder_id IS NOT NULL)`,
+      ),
+    )
+    .get();
+  return c.json({
+    enabled: cfg.enabled,
+    desktopEnabled: cfg.enabled && cfg.desktopEnabled,
+    unreadTotal: Number(unreadRow?.n ?? 0),
+    event: cfg.enabled && cfg.desktopEnabled ? getLatestNotifyEvent() : null,
+  });
 });
 
 // ---------- 统计 ----------

@@ -5,7 +5,7 @@
  *  - ≥1000px：三栏，点列表在右侧原地阅读，不打断浏览；
  *  - <1000px：单栏，点开邮件整屏进入阅读页（带返回）。
  */
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentRef } from 'react';
 import {
   FlatList,
   Platform,
@@ -33,6 +33,9 @@ import { displayName, fmtFullTime, font, hairline, radius, type Palette, type Sh
 import { useColors, useStyles, useTheme } from '../ThemeProvider';
 import { useViewport } from '../layout';
 import { mergeSyncStatus, useSyncMonitor } from '../lib/useSyncMonitor';
+import { useShortcuts } from '../lib/useShortcuts';
+import ShortcutHelp from '../components/ShortcutHelp';
+import { registerShellOpenMessage, showDesktopNotification, updateDesktopBadge } from '../webShell';
 
 const PAGE_SIZE = 50;
 
@@ -163,6 +166,9 @@ export default function Home({
   const [compose, setCompose] = useState<ComposeSeed | null>(null);
   const [composeKey, setComposeKey] = useState(0);
   const [draftCount, setDraftCount] = useState(0);
+  const [shortcutHelpOpen, setShortcutHelpOpen] = useState(false);
+  const searchInputRef = useRef<ComponentRef<typeof TextInput>>(null);
+  const activeDetailRef = useRef<MessageDetail | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [sendHistoryOpen, setSendHistoryOpen] = useState(false);
   /** 手动戳一次重新拉取（发信后副本要等后台同步落库） */
@@ -178,9 +184,50 @@ export default function Home({
   const colors = useColors();
   const { dark, toggle } = useTheme();
   const { width, isDesktop } = useViewport();
+  const lastNotifySeq = useRef<number | null>(null);
+  const checkDesktopNotify = useCallback(async () => {
+    try {
+      const latest = await api.latestNotification();
+      updateDesktopBadge(latest.unreadTotal);
+      const ev = latest.event;
+      if (!ev) {
+        if (lastNotifySeq.current === null) lastNotifySeq.current = 0;
+        return;
+      }
+      if (lastNotifySeq.current === null) {
+        lastNotifySeq.current = ev.seq;
+        return;
+      }
+      if (ev.seq > lastNotifySeq.current) {
+        lastNotifySeq.current = ev.seq;
+        if (latest.desktopEnabled) {
+          showDesktopNotification(ev, (id) => {
+            setCompose(null);
+            onSelect(id);
+          });
+        }
+      }
+    } catch {
+      /* 旧版后端无此端点或临时断网时静默忽略 */
+    }
+  }, [api, onSelect]);
+
+  useEffect(() => {
+    lastNotifySeq.current = null;
+    void checkDesktopNotify();
+  }, [checkDesktopNotify]);
+
+  useEffect(() => {
+    return registerShellOpenMessage((id) => {
+      setCompose(null);
+      onSelect(id);
+    });
+  }, [onSelect]);
+
   const { rows: syncRows, refreshSyncStatus } = useSyncMonitor(api, accountRows, () => {
     void load();
     void loadFolders();
+    void checkDesktopNotify();
   });
   const accounts = useMemo(() => mergeSyncStatus(accountRows, syncRows), [accountRows, syncRows]);
   const activeFolder = filter.startsWith('folder:') ? folders.find((folder) => folder.id === filter.slice(7)) : undefined;
@@ -194,6 +241,9 @@ export default function Home({
     [accounts],
   );
   const unreadTotal = accounts.reduce((n, a) => n + (a.unread || 0), 0);
+  useEffect(() => {
+    updateDesktopBadge(unreadTotal);
+  }, [unreadTotal]);
   const lastSyncAt = scopedAccounts.reduce<number | null>(
     (max, a) => (a.lastSyncAt && (!max || a.lastSyncAt > max) ? a.lastSyncAt : max),
     null,
@@ -387,8 +437,8 @@ export default function Home({
       exitSelect();
       await load();
       await loadFolders();
-      // 移动/删除后目标文件夹里的邮件是新 UID，等后台同步落库再刷一次
-      if (action === 'trash' || action === 'move') {
+      // 归档/移动/删除后目标文件夹里的邮件是新 UID，等后台同步落库再刷一次
+      if (action === 'trash' || action === 'move' || action === 'archive') {
         setTimeout(() => setTick((t) => t + 1), 3000);
       }
     } catch (e) {
@@ -650,6 +700,160 @@ export default function Home({
     return m ? accountName(m.accountId) : undefined;
   })();
 
+  /** 从列表移除一封邮件并在桌面端自动推进选中下一封（或上一封） */
+  function removeAndAdvance(id: string) {
+    const idx = items.findIndex((x) => x.id === id);
+    const nextId = isDesktop ? (items[idx + 1]?.id ?? items[idx - 1]?.id ?? null) : null;
+    setItems((prev) => prev.filter((x) => x.id !== id));
+    onSelect(nextId);
+  }
+
+  function handleMessageDeleted(id: string) {
+    removeAndAdvance(id);
+    setNotice('已移到垃圾箱');
+    void loadFolders();
+    setTimeout(() => setTick((t) => t + 1), 2500);
+  }
+
+  function handleMessageArchived(id: string) {
+    removeAndAdvance(id);
+    setNotice('已归档');
+    void loadFolders();
+    setTimeout(() => setTick((t) => t + 1), 2500);
+  }
+
+  async function archiveSingle(id: string) {
+    if (batchBusy) return;
+    setBatchBusy(true);
+    setNotice(null);
+    try {
+      const r = await api.archiveMessage(id);
+      if (!r.ok && r.warning) {
+        setNotice(r.warning);
+        return;
+      }
+      handleMessageArchived(id);
+    } catch (e) {
+      setNotice(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBatchBusy(false);
+    }
+  }
+
+  async function trashSingle(id: string) {
+    if (batchBusy) return;
+    setBatchBusy(true);
+    setNotice(null);
+    try {
+      if (id.startsWith('draft:')) {
+        await api.deleteDraft(id.slice(6));
+      } else {
+        await api.deleteMessage(id);
+      }
+      handleMessageDeleted(id);
+    } catch (e) {
+      setNotice(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBatchBusy(false);
+    }
+  }
+
+  async function setSingleSeen(m: Message, seen: boolean) {
+    if (m.draft || m.seen === seen) return;
+    onMessageUpdated(m.id, { seen });
+    try {
+      await api.patchMessage(m.id, { seen });
+    } catch {
+      onMessageUpdated(m.id, { seen: !seen });
+    }
+  }
+
+  function stepSelection(delta: number) {
+    if (items.length === 0) return;
+    const idx = selectedId ? items.findIndex((x) => x.id === selectedId) : -1;
+    const targetIdx = idx === -1 ? (delta > 0 ? 0 : items.length - 1) : Math.max(0, Math.min(items.length - 1, idx + delta));
+    const target = items[targetIdx];
+    if (target && !target.draft) onSelect(target.id);
+  }
+
+  const shortcutModalBlocking = Boolean(compose || folderDlg || moveOpen || browseOpen || sendHistoryOpen);
+  useShortcuts(
+    {
+      inInput: {
+        Escape: () => {
+          if (shortcutHelpOpen) setShortcutHelpOpen(false);
+          else if (query) setQuery('');
+        },
+      },
+      chords: shortcutHelpOpen
+        ? undefined
+        : {
+            i: () => { setFilter('all'); setQuery(''); },
+            u: () => { setFilter('unread'); setQuery(''); },
+            s: () => { setFilter('starred'); setQuery(''); },
+            t: () => { setFilter('sent'); setQuery(''); },
+            d: () => { setFilter('drafts'); setQuery(''); },
+          },
+      keys: {
+        '?': () => setShortcutHelpOpen((v) => !v),
+        Escape: () => {
+          if (shortcutHelpOpen) setShortcutHelpOpen(false);
+          else if (selectMode) exitSelect();
+          else if (query) setQuery('');
+          else if (!isDesktop && selectedId) onSelect(null);
+        },
+        ...(shortcutHelpOpen
+          ? {}
+          : {
+              j: () => stepSelection(1),
+              ArrowDown: () => stepSelection(1),
+              k: () => stepSelection(-1),
+              ArrowUp: () => stepSelection(-1),
+              c: () => openCompose(),
+              '/': () => searchInputRef.current?.focus(),
+              e: () => {
+                if (selectMode && selectedIds.length > 0) void runBatch('archive');
+                else if (selectedId && !selectedId.startsWith('draft:')) void archiveSingle(selectedId);
+              },
+              '#': () => {
+                if (selectMode && selectedIds.length > 0) void runBatch('trash');
+                else if (selectedId) void trashSingle(selectedId);
+              },
+              Delete: () => {
+                if (selectMode && selectedIds.length > 0) void runBatch('trash');
+                else if (selectedId) void trashSingle(selectedId);
+              },
+              s: () => {
+                const cur = items.find((x) => x.id === selectedId);
+                if (cur && !cur.draft) void toggleStar(cur);
+              },
+              u: () => {
+                const cur = items.find((x) => x.id === selectedId);
+                if (cur) void setSingleSeen(cur, false);
+              },
+              U: () => {
+                const cur = items.find((x) => x.id === selectedId);
+                if (cur) void setSingleSeen(cur, true);
+              },
+              r: () => {
+                if (activeDetailRef.current && !activeDetailRef.current.draft) openReply(activeDetailRef.current);
+              },
+              a: () => {
+                const d = activeDetailRef.current;
+                if (d && !d.draft) {
+                  if (d.ccAddrs || (d.toAddrs || '').includes(',')) openReplyAll(d);
+                  else openReply(d);
+                }
+              },
+              f: () => {
+                if (activeDetailRef.current && !activeDetailRef.current.draft) openForward(activeDetailRef.current);
+              },
+            }),
+      },
+    },
+    !shortcutModalBlocking,
+  );
+
   // ---------------------------------------------------------------- 紧凑模式
   // 写作器优先于阅读页：从阅读页点「回复」后，整屏切成写作器
   if (!isDesktop && compose) {
@@ -676,15 +880,12 @@ export default function Home({
           accountName={selectedAccount}
           onBack={() => onSelect(null)}
           onUpdated={(patch) => onMessageUpdated(selectedId, patch)}
+          onLoaded={(m) => { activeDetailRef.current = m; }}
           onReply={openReply}
           onReplyAll={openReplyAll}
           onForward={openForward}
-          onDeleted={() => {
-            onSelect(null);
-            setItems((prev) => prev.filter((x) => x.id !== selectedId));
-            setNotice('已移到垃圾箱');
-            setTimeout(() => setTick((t) => t + 1), 2500);
-          }}
+          onArchived={() => handleMessageArchived(selectedId)}
+          onDeleted={() => handleMessageDeleted(selectedId)}
         />
       </View>
     );
@@ -742,6 +943,7 @@ export default function Home({
         <View style={styles.searchBox}>
           <Icon name="search" size={15} color={colors.faint} />
           <TextInput
+            ref={searchInputRef}
             style={styles.searchInput}
             placeholder="搜索主题、发件人或正文"
             placeholderTextColor={colors.faint}
@@ -792,6 +994,7 @@ export default function Home({
             <BatchButton icon="mailOpen" label="已读" disabled={batchBusy} onPress={() => void runBatch('seen')} />
             <BatchButton icon="unread" label="未读" disabled={batchBusy} onPress={() => void runBatch('unseen')} />
             <BatchButton icon="star" label="星标" disabled={batchBusy} onPress={() => void runBatch('star')} />
+            <BatchButton icon="archive" label="归档" disabled={batchBusy} onPress={() => void runBatch('archive')} />
             <BatchButton icon="folder" label="移动" disabled={batchBusy} onPress={() => setMoveOpen(true)} />
             <BatchButton icon="trash" label="删除" danger disabled={batchBusy} onPress={() => void runBatch('trash')} />
           </ScrollView>
@@ -1046,6 +1249,7 @@ export default function Home({
           }}
         />
       ) : null}
+      {shortcutHelpOpen ? <ShortcutHelp onClose={() => setShortcutHelpOpen(false)} /> : null}
     </View>
   );
 
@@ -1076,6 +1280,7 @@ export default function Home({
             setFolderDlg({ kind: 'delete', folder: f });
           }}
           onOpenSettings={onOpenSettings}
+          onOpenShortcuts={() => setShortcutHelpOpen(true)}
           connected={connected}
           syncing={syncing}
           hasSyncIssues={syncIssues.length > 0}
@@ -1102,16 +1307,12 @@ export default function Home({
               pane
               accountName={selectedAccount}
               onUpdated={(patch) => onMessageUpdated(selectedId, patch)}
+              onLoaded={(m) => { activeDetailRef.current = m; }}
               onReply={openReply}
               onReplyAll={openReplyAll}
               onForward={openForward}
-              onDeleted={() => {
-                onSelect(null);
-                setItems((prev) => prev.filter((x) => x.id !== selectedId));
-                setNotice('已移到垃圾箱');
-                void loadFolders();
-                setTimeout(() => setTick((t) => t + 1), 2500);
-              }}
+              onArchived={() => handleMessageArchived(selectedId)}
+              onDeleted={() => handleMessageDeleted(selectedId)}
             />
           ) : (
             <View style={styles.readerEmpty}>
@@ -1207,7 +1408,7 @@ function BatchButton({
   disabled,
   danger,
 }: {
-  icon: 'mailOpen' | 'unread' | 'star' | 'folder' | 'trash';
+  icon: 'mailOpen' | 'unread' | 'star' | 'archive' | 'folder' | 'trash';
   label: string;
   onPress: () => void;
   disabled?: boolean;

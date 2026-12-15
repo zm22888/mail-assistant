@@ -20,11 +20,11 @@ import { db } from '../db';
 import { folders, messages } from '../db/schema';
 import type { AccountRow, FolderRow } from '../db/schema';
 import { config } from '../config';
-import { accountServerConfig } from './account';
+import { resolveAccountServerConfig } from './account';
 import { normalizeProtocol } from './types';
 import { listMailboxes, withClient } from '../imap/client';
 import type { ComposedMail } from './compose';
-import { describeSmtpError, sendRawMail, smtpConfigOf, SmtpOutcomeUnknown } from './smtp';
+import { describeSmtpError, resolveSmtpConfig, sendRawMail, SmtpOutcomeUnknown } from './smtp';
 import { parseMail } from './parse';
 import { storeParsedMessage } from './body';
 
@@ -72,7 +72,7 @@ async function resolveImapSentFolder(acc: AccountRow): Promise<string | null> {
   const cached = findServerSentFolder(acc.id);
   if (cached && cached.path !== LOCAL_SENT_PATH) return cached.path;
   try {
-    const boxes = await withClient(accountServerConfig(acc), (client) => listMailboxes(client));
+    const boxes = await withClient(await resolveAccountServerConfig(acc), (client) => listMailboxes(client));
     const hit =
       boxes.find((b) => /(^|\\)sent/i.test(b.specialUse || '')) ??
       boxes.find((b) => /^(sent|已发送|sent messages|sent items)/i.test(b.name || b.path));
@@ -101,7 +101,7 @@ async function resolveImapSentFolder(acc: AccountRow): Promise<string | null> {
 
 /** APPEND 一份原文到服务器 Sent，返回 UID（服务器不支持 UIDPLUS 时按 Message-ID 回查） */
 async function appendToSent(acc: AccountRow, folderPath: string, mail: ComposedMail): Promise<number | null> {
-  return withClient(accountServerConfig(acc), async (client) => {
+  return withClient(await resolveAccountServerConfig(acc), async (client) => {
     const res = await client.append(folderPath, mail.raw, ['\\Seen']);
     if (res && typeof res.uid === 'number' && res.uid > 0) return res.uid;
     const lock = await client.getMailboxLock(folderPath);
@@ -191,7 +191,7 @@ export async function saveSentCopy(acc: AccountRow, mail: ComposedMail): Promise
 
 /** 投递成功后，由调用方先持久化投递结果，再尝试保存副本。 */
 export async function submitComposedMail(acc: AccountRow, mail: ComposedMail): Promise<void> {
-  const cfg = smtpConfigOf(acc);
+  const cfg = await resolveSmtpConfig(acc);
   if (!cfg) throw new SendError('该账号还没有配置 SMTP 发信参数，请到设置里补上服务器地址与端口');
 
   try {

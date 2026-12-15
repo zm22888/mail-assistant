@@ -25,6 +25,12 @@ export interface Account extends SyncState {
   secure: boolean;
   username: string;
   unread: number;
+  /** 认证方式：password（默认）或 oauth_microsoft（Outlook 设备码登录） */
+  authType?: 'password' | 'oauth_microsoft';
+  oauthClientId?: string | null;
+  oauthTenant?: string | null;
+  oauthExpiresAt?: number | null;
+  hasRefreshToken?: boolean;
   /** 发信（SMTP）配置，未填写则 smtpHost 为空、canSend 为 false */
   smtpHost?: string | null;
   smtpPort?: number | null;
@@ -36,6 +42,8 @@ export interface Account extends SyncState {
   fromAddr?: string | null;
   /** 邮件签名（纯文本，多行）。写新邮件/回复时插到正文里，为空表示不加签名 */
   signature?: string | null;
+  /** 手动指定的归档文件夹 ID；为空表示自动识别 */
+  archiveFolderId?: string | null;
   /** 后端推断的发件地址建议值 */
   fromAddrGuess?: string | null;
   /** 后端按邮箱域名推断的发信参数，供「还没配发信」的账号做预填建议 */
@@ -99,7 +107,7 @@ export interface Folder {
 }
 
 /** 批量操作的动作 */
-export type BatchAction = 'seen' | 'unseen' | 'star' | 'unstar' | 'trash' | 'move';
+export type BatchAction = 'seen' | 'unseen' | 'star' | 'unstar' | 'trash' | 'archive' | 'move';
 
 export interface BatchResult {
   ok: boolean;
@@ -229,6 +237,8 @@ export interface NewAccountInput {
   fromAddr?: string;
   /** 邮件签名（纯文本）；空串表示不加签名 */
   signature?: string;
+  /** 手动指定的归档文件夹 ID；传 null 或空串恢复自动识别 */
+  archiveFolderId?: string | null;
   testSmtp?: boolean;
   /** 走中转时的 TLS 服务器名（真实服务商域名），直连不填 */
   imapServername?: string;
@@ -262,6 +272,49 @@ export interface ImportResult {
   failed: { name: string; reason: string }[];
   accounts: Account[];
 }
+
+export interface NotificationSettings {
+  enabled: boolean;
+  desktopEnabled: boolean;
+  barkUrl: string;
+  webhookUrl: string;
+  quietEnabled: boolean;
+  quietStart: string;
+  quietEnd: string;
+  accountIds: string[] | null;
+  mergeThreshold: number;
+}
+
+export interface NotifyEvent {
+  seq: number;
+  createdAt: number;
+  title: string;
+  body: string;
+  count: number;
+  messageId: string | null;
+  accountId: string;
+}
+
+export interface LatestNotificationResponse {
+  enabled: boolean;
+  desktopEnabled: boolean;
+  unreadTotal: number;
+  event: NotifyEvent | null;
+}
+
+export interface MicrosoftDeviceFlowStart {
+  flowId: string;
+  userCode: string;
+  verificationUri: string;
+  expiresIn: number;
+  interval: number;
+  message: string;
+}
+
+export type MicrosoftDeviceFlowPoll =
+  | { status: 'pending'; interval: number; slowDown?: boolean }
+  | { status: 'authorized'; account: Account }
+  | { status: 'failed'; error: string };
 
 export class ApiError extends Error {
   constructor(message: string, readonly sendClientKey?: string, readonly status?: number) {
@@ -420,6 +473,11 @@ export class Api {
     return this.req('DELETE', `/api/messages/${id}`);
   }
 
+  /** 归档单封（复用批量归档接口） */
+  archiveMessage(id: string): Promise<BatchResult> {
+    return this.batchMessages({ ids: [id], action: 'archive' });
+  }
+
   message(id: string): Promise<MessageDetail> {
     return this.req('GET', `/api/messages/${id}`);
   }
@@ -525,6 +583,41 @@ export class Api {
     const qs = new URLSearchParams();
     if (q.trim()) qs.set('q', q.trim());
     return this.req('GET', `/api/contacts?${qs.toString()}`);
+  }
+
+  notificationSettings(): Promise<NotificationSettings> {
+    return this.req('GET', '/api/settings/notifications');
+  }
+
+  saveNotificationSettings(patch: Partial<NotificationSettings>): Promise<NotificationSettings> {
+    return this.req('PATCH', '/api/settings/notifications', patch);
+  }
+
+  testNotification(override: Partial<NotificationSettings> = {}): Promise<{
+    ok: boolean;
+    error?: string;
+    channels?: { desktop?: string; bark?: { ok: boolean; error?: string }; webhook?: { ok: boolean; error?: string } };
+  }> {
+    return this.req('POST', '/api/settings/notifications/test', override);
+  }
+
+  latestNotification(signal?: AbortSignal): Promise<LatestNotificationResponse> {
+    return this.req('GET', '/api/notifications/latest', undefined, signal);
+  }
+
+  startMicrosoftOAuth(input: {
+    clientId?: string;
+    tenant?: string;
+    username?: string;
+    name?: string;
+    fromName?: string;
+    accountId?: string;
+  }): Promise<MicrosoftDeviceFlowStart> {
+    return this.req('POST', '/api/oauth/microsoft/start', input);
+  }
+
+  pollMicrosoftOAuth(flowId: string): Promise<MicrosoftDeviceFlowPoll> {
+    return this.req('GET', `/api/oauth/microsoft/poll/${encodeURIComponent(flowId)}`);
   }
 
   /**

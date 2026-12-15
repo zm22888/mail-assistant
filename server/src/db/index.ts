@@ -108,6 +108,24 @@ CREATE TABLE IF NOT EXISTS sends (
   created_at INTEGER NOT NULL,
   finished_at INTEGER
 );
+
+-- 应用级配置（通知推送等）
+CREATE TABLE IF NOT EXISTS app_settings (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+-- 通知去重日志
+CREATE TABLE IF NOT EXISTS notify_log (
+  dedupe_key TEXT PRIMARY KEY,
+  account_id TEXT NOT NULL,
+  message_id TEXT,
+  title TEXT NOT NULL,
+  body TEXT,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS notify_log_created_idx ON notify_log(created_at);
 `);
 
 const sendColumns = new Set(sqlite.prepare<[], { name: string }>('PRAGMA table_info(sends)').all().map((row) => row.name));
@@ -177,6 +195,16 @@ for (const ddl of [
   'ALTER TABLE folders ADD COLUMN delimiter TEXT',
   // 每个账号一份邮件签名（纯文本）。老库补列后默认 NULL，等于「没签名」，不影响发信
   'ALTER TABLE accounts ADD COLUMN signature TEXT',
+  // 手动指定的归档目标文件夹 ID；为空时按 \Archive 或名称自动识别
+  'ALTER TABLE accounts ADD COLUMN archive_folder_id TEXT',
+  // Stage 3（OAuth2）：支持 Outlook 等现代认证（XOAUTH2），老账号默认 password
+  "ALTER TABLE accounts ADD COLUMN auth_type TEXT NOT NULL DEFAULT 'password'",
+  'ALTER TABLE accounts ADD COLUMN oauth_client_id TEXT',
+  'ALTER TABLE accounts ADD COLUMN oauth_tenant TEXT',
+  'ALTER TABLE accounts ADD COLUMN oauth_access_token_enc TEXT',
+  'ALTER TABLE accounts ADD COLUMN oauth_refresh_token_enc TEXT',
+  'ALTER TABLE accounts ADD COLUMN oauth_expires_at INTEGER',
+  'ALTER TABLE accounts ADD COLUMN oauth_scope TEXT',
 ]) {
   try {
     sqlite.exec(ddl);

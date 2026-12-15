@@ -21,7 +21,7 @@ const sourcePaths = [
   '.dockerignore', '.env.example', '.nvmrc', 'Dockerfile', 'README.md', 'docker-compose.yml',
   'server/package.json', 'server/package-lock.json', 'server/tsconfig.json', 'server/src',
   ...['smoke-test.mjs', 'regression-check.ts', 'sync-reconcile-check.ts', 'fts-check.ts', 'pop3-check.ts', 'smtp-check.ts',
-    'folders-batch-check.ts', 'transfer-check.ts', 'signature-check.ts', 'pagination-check.ts', 'reindex.ts', 'smtp-diag.cjs']
+    'folders-batch-check.ts', 'archive-check.ts', 'notify-check.ts', 'oauth-check.ts', 'transfer-check.ts', 'signature-check.ts', 'pagination-check.ts', 'reindex.ts', 'smtp-diag.cjs']
     .map((file) => 'server/scripts/' + file),
   ...['AGENTS.md', 'App.tsx', 'LICENSE', 'app.json', 'eas.json', 'index.ts', 'package.json', 'package-lock.json', 'tsconfig.json', 'assets', 'src']
     .map((file) => 'app/' + file),

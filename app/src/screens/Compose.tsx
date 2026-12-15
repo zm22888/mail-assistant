@@ -24,6 +24,7 @@ import {
   signatureHtml,
   swapSignature,
 } from '../lib/signature';
+import { useShortcuts } from '../lib/useShortcuts';
 
 export interface ComposeSeed {
   accountId?: string;
@@ -379,6 +380,28 @@ export default function Compose({
     if (dirty.current && !draftLocked.current) await saveDraft();
     onClose();
   }
+
+  useShortcuts(
+    {
+      inInput: {
+        'Mod+Enter': () => {
+          void doSend();
+        },
+        'Mod+s': () => {
+          void saveDraft(true);
+        },
+        Escape: () => {
+          void close();
+        },
+      },
+      keys: {
+        Escape: () => {
+          void close();
+        },
+      },
+    },
+    !attempt && !sending,
+  );
 
   /**
    * 手动插入签名：用户把签名删了、或打开的是签名功能上线前的老草稿时用。

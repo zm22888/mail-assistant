@@ -12,7 +12,7 @@ import { db, sqlite } from '../db';
 import { accounts, attachments, folders, messages } from '../db/schema';
 import type { MessageRow } from '../db/schema';
 import { config } from '../config';
-import { accountServerConfig } from './account';
+import { resolveAccountServerConfig } from './account';
 import { normalizeProtocol } from './types';
 import type { ParsedMail } from './parse';
 import { parseMail } from './parse';
@@ -30,7 +30,7 @@ async function fetchRawPop3(msg: MessageRow): Promise<Buffer> {
   if (!msg.remoteId) throw new Error('该邮件缺少 UIDL，无法定位');
   const acc = db.select().from(accounts).where(eq(accounts.id, msg.accountId)).get();
   if (!acc) throw new Error('账号不存在');
-  const client = await connectPop3(accountServerConfig(acc));
+  const client = await connectPop3(await resolveAccountServerConfig(acc));
   try {
     const refs = await client.uidl();
     const hit = refs.find((r) => r.uidl === msg.remoteId);
@@ -90,7 +90,7 @@ export async function loadMessageBody(msg: MessageRow): Promise<void> {
   const raw =
     normalizeProtocol(acc.protocol) === 'pop3'
       ? await fetchRawPop3(msg)
-      : await withClient(accountServerConfig(acc), (client) => fetchRawMessage(client, folder.path, msg.uid));
+      : await withClient(await resolveAccountServerConfig(acc), (client) => fetchRawMessage(client, folder.path, msg.uid));
   if (!raw || raw.length === 0) throw new Error('服务器未返回邮件内容');
 
   storeParsedMessage(msg, await parseMail(raw));

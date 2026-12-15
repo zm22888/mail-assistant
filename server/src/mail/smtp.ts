@@ -10,6 +10,7 @@ import { createTransport } from 'nodemailer';
 import type { AccountRow } from '../db/schema';
 import { decryptSecret } from '../crypto';
 import { normalizeAuthSecret } from './hostfix';
+import { ensureMicrosoftAccessToken } from './oauth';
 
 export interface SmtpConfig {
   host: string;
@@ -17,6 +18,8 @@ export interface SmtpConfig {
   secure: boolean;
   username: string;
   password: string;
+  /** OAuth2（如 Outlook 现代认证）时填入最新 accessToken，走 XOAUTH2 */
+  accessToken?: string;
   acceptInvalidTls: boolean;
   /** 非 465 端口是否强制 STARTTLS；本地假服务器测试时置 false */
   requireTls?: boolean;
@@ -88,7 +91,7 @@ export function smtpConfigOf(acc: AccountRow): SmtpConfig | null {
     port,
     secure,
     username: acc.smtpUsername || acc.username,
-    password: normalizeAuthSecret(decryptSecret(acc.passwordEnc), acc.smtpServername || acc.smtpHost || acc.host),
+    password: acc.passwordEnc ? normalizeAuthSecret(decryptSecret(acc.passwordEnc), acc.smtpServername || acc.smtpHost || acc.host) : '',
     acceptInvalidTls: acc.acceptInvalidTls,
     servername: acc.smtpServername,
     // 默认强制 STARTTLS；只有显式设置 SMTP_REQUIRE_TLS=0（本地中转/回归测试）才允许明文
@@ -96,12 +99,25 @@ export function smtpConfigOf(acc: AccountRow): SmtpConfig | null {
   };
 }
 
+/** 异步还原 SMTP 配置：OAuth 账号自动确保 access_token 有效 */
+export async function resolveSmtpConfig(acc: AccountRow): Promise<SmtpConfig | null> {
+  const base = smtpConfigOf(acc);
+  if (!base) return null;
+  if (acc.authType === 'oauth_microsoft') {
+    const accessToken = await ensureMicrosoftAccessToken(acc);
+    return { ...base, password: '', accessToken };
+  }
+  return base;
+}
+
 function transportOf(cfg: SmtpConfig) {
   return createTransport({
     host: cfg.host,
     port: cfg.port,
     secure: cfg.secure,
-    auth: { user: cfg.username, pass: cfg.password },
+    auth: cfg.accessToken
+      ? { type: 'OAuth2', user: cfg.username, accessToken: cfg.accessToken }
+      : { user: cfg.username, pass: cfg.password },
     // 587 / 25 走 STARTTLS：服务器必须支持并把连接升级，否则宁可不发
     requireTLS: cfg.requireTls ?? !cfg.secure,
     tls: {

@@ -197,8 +197,8 @@ function folderTree(folders: Folder[]) {
   const visible = folders
     .filter((f) => {
       const su = (f.specialUse || '').toLowerCase();
-      // 系统文件夹（已发送/草稿/垃圾箱/垃圾邮件）顶部导航已有，这里只列用户自己的文件夹
-      if (su) return false;
+      // 系统文件夹（已发送/草稿/垃圾箱/垃圾邮件）顶部导航已有，归档文件夹保留在目录树中便于查阅
+      if (su && su !== '\\archive') return false;
       return f.path.toUpperCase() !== 'INBOX';
     })
     .sort((a, b) => a.path.localeCompare(b.path));
@@ -226,6 +226,7 @@ export default function Sidebar({
   draftCount = 0,
   onCompose,
   onOpenSettings,
+  onOpenShortcuts,
   onCreateFolder,
   onRenameFolder,
   onDeleteFolder,
@@ -246,6 +247,7 @@ export default function Sidebar({
   draftCount?: number;
   onCompose: () => void;
   onOpenSettings: () => void;
+  onOpenShortcuts?: () => void;
   connected: boolean;
   syncing: boolean;
   hasSyncIssues: boolean;
@@ -255,6 +257,7 @@ export default function Sidebar({
   const colors = useColors();
   const { dark, toggle } = useTheme();
   const [settingsHover, setSettingsHover] = useState(false);
+  const [shortcutHover, setShortcutHover] = useState(false);
   const [themeHover, setThemeHover] = useState(false);
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
   const [addHover, setAddHover] = useState(false);
@@ -397,6 +400,21 @@ export default function Sidebar({
             <View style={[styles.knob, dark ? { left: 15 } : { left: 2 }]} />
           </View>
         </Pressable>
+
+        {onOpenShortcuts ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="键盘快捷键"
+            onPress={onOpenShortcuts}
+            onHoverIn={() => setShortcutHover(true)}
+            onHoverOut={() => setShortcutHover(false)}
+            style={[styles.settingsRow, shortcutHover && ({ backgroundColor: colors.hover } as ViewStyle)]}
+          >
+            <Icon name="keyboard" size={16} color={shortcutHover ? colors.ink : colors.sub} />
+            <Text style={styles.settingsText}>快捷键</Text>
+            <Text style={styles.statusTime}>?</Text>
+          </Pressable>
+        ) : null}
 
         <Pressable
           accessibilityRole="button"

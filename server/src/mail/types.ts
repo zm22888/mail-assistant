@@ -6,6 +6,9 @@ export interface MailServerConfig {
   acceptInvalidTls: boolean;
   username: string;
   password: string;
+  /** 认证方式：默认 password；oauth2 时使用 accessToken 走 XOAUTH2 */
+  authType?: 'password' | 'oauth2';
+  accessToken?: string;
   /**
    * TLS 握手的服务器名（SNI + 证书校验目标）。只有走中转时才需要：
    * host 指向中转机，servername 仍是真实服务商域名。

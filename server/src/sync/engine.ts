@@ -11,11 +11,18 @@ import { connectPop3 } from '../pop3/client';
 import type { Pop3Client, Pop3MessageRef } from '../pop3/client';
 import { parseMail } from '../mail/parse';
 import { storeParsedMessage } from '../mail/body';
-import { accountServerConfig } from '../mail/account';
+import { accountServerConfig, resolveAccountServerConfig } from '../mail/account';
+import { OAuthError } from '../mail/oauth';
 import { normalizeProtocol } from '../mail/types';
 import type { MailServerConfig } from '../mail/types';
 import { purgeFolderMessages, purgeMessagesWithFiles } from '../db/purge';
 import { classifySyncError, describeConnectError, type SyncErrorKind } from '../mail/netdiag';
+import { dispatchNewInboxMessages, type NewInboxMessage } from '../notify/dispatcher';
+
+function isInboxFolder(folder: Pick<FolderRow, 'path' | 'specialUse'>): boolean {
+  const su = (folder.specialUse || '').trim().toLowerCase();
+  return su === '\\inbox' || su === 'inbox' || folder.path.trim().toUpperCase() === 'INBOX';
+}
 
 const NOSELECT_FLAG = '\\noselect'; // 含前导反斜杠，统一转小写后比较（QQ 返回 \NoSelect，RFC 写法 \Noselect）
 const MIN_RETRY_MS = 30_000;
@@ -35,6 +42,9 @@ function failureDelay(consecutiveFailures: number): number {
 }
 
 function syncFailure(err: unknown, host: string) {
+  if (err instanceof OAuthError) {
+    return { kind: err.kind, error: err.message.slice(0, 500) };
+  }
   const kind = classifySyncError(err);
   const detail = describeConnectError(err, host);
   const hint = kind === 'auth'
@@ -160,7 +170,7 @@ export class SyncManager {
   private async run(acc: AccountRow): Promise<{ ok: boolean; error?: string }> {
     let outcome: SyncOutcome;
     try {
-      const cfg = accountServerConfig(acc);
+      const cfg = acc.authType === 'oauth_microsoft' ? await resolveAccountServerConfig(acc) : accountServerConfig(acc);
       if (normalizeProtocol(acc.protocol) === 'pop3') {
         await this.syncPop3Account(acc, cfg);
         outcome = { status: 'ok' };
@@ -193,9 +203,11 @@ export class SyncManager {
       await this.discoverFolders(client, acc);
       const localFolders = db.select().from(folders).where(eq(folders.accountId, acc.id)).all();
       const failures: { kind: SyncErrorKind; error: string }[] = [];
+      const newInbox: NewInboxMessage[] = [];
       for (const f of localFolders) {
         try {
-          await this.syncFolder(client, acc, f);
+          const added = await this.syncFolder(client, acc, f);
+          if (added.length > 0) newInbox.push(...added);
           db.update(folders).set({ lastError: null }).where(eq(folders.id, f.id)).run();
         } catch (err) {
           // 单个文件夹失败不中断账号同步（如服务器未正确标注 \Noselect 的占位文件夹）
@@ -207,6 +219,9 @@ export class SyncManager {
             .where(eq(folders.id, f.id))
             .run();
         }
+      }
+      if (newInbox.length > 0) {
+        void dispatchNewInboxMessages(newInbox).catch((err) => console.warn('[notify] 派发异常', err));
       }
       const allFailed = failures.length > 0 && failures.length === localFolders.length;
       if (!allFailed) await this.prefetchImapBodies(client, acc);
@@ -330,10 +345,25 @@ export class SyncManager {
       nextUid += 1;
     }
 
+    const isInitial = folder.syncedAt === null;
     sqlite.transaction(() => {
       for (const row of rows) db.insert(messages).values(row).run();
     })();
     db.update(folders).set({ syncedAt: Date.now() }).where(eq(folders.id, folder.id)).run();
+
+    if (!isInitial && rows.length > 0) {
+      const items: NewInboxMessage[] = rows.map((r) => ({
+        id: r.id,
+        messageId: r.messageId ?? null,
+        accountId: acc.id,
+        accountName: acc.name,
+        subject: r.subject ?? null,
+        fromName: r.fromName ?? null,
+        fromAddr: r.fromAddr ?? null,
+        date: r.date ?? null,
+      }));
+      void dispatchNewInboxMessages(items).catch((err) => console.warn('[notify] POP3 派发异常', err));
+    }
 
     if (fresh.length > batch.length) {
       console.log(
@@ -455,8 +485,11 @@ export class SyncManager {
   }
 
   /** 单文件夹增量同步：UIDVALIDITY 变化时全量重建，否则只拉 uid > lastUid 的新邮件 */
-  private async syncFolder(client: ImapFlow, acc: AccountRow, folder: FolderRow): Promise<void> {
+  private async syncFolder(client: ImapFlow, acc: AccountRow, folder: FolderRow): Promise<NewInboxMessage[]> {
     const lock = await client.getMailboxLock(folder.path);
+    const isInitial = folder.syncedAt === null;
+    const trackNotify = !isInitial && isInboxFolder(folder);
+    const newUnread: NewInboxMessage[] = [];
     try {
       const mb = client.mailbox as unknown as { uidValidity?: number | bigint } | boolean | undefined;
       if (!mb || typeof mb === 'boolean') throw new Error(`无法打开文件夹 ${folder.path}`);
@@ -495,16 +528,30 @@ export class SyncManager {
           seen: flagsArr.includes('\\Seen'),
           starred: flagsArr.includes('\\Flagged'),
         };
+        const msgId = `${acc.id}__${folder.id}__${m.uid}`;
         db.insert(messages)
-          .values({ id: `${acc.id}__${folder.id}__${m.uid}`, accountId: acc.id, folderId: folder.id, uid: m.uid, ...shared })
+          .values({ id: msgId, accountId: acc.id, folderId: folder.id, uid: m.uid, ...shared })
           .onConflictDoUpdate({ target: messages.id, set: shared })
           .run();
+        if (trackNotify && !shared.seen) {
+          newUnread.push({
+            id: msgId,
+            messageId: shared.messageId,
+            accountId: acc.id,
+            accountName: acc.name,
+            subject: shared.subject,
+            fromName: shared.fromName,
+            fromAddr: shared.fromAddr,
+            date: shared.date,
+          });
+        }
         if (m.uid > lastUid) lastUid = m.uid;
       }
       db.update(folders).set({ lastUid }).where(eq(folders.id, folder.id)).run();
       // 信头同步完成后，对齐已有邮件的已读/星标，并清理服务器端已删除的邮件
       await this.reconcileFolder(client, folder);
       db.update(folders).set({ syncedAt: Date.now() }).where(eq(folders.id, folder.id)).run();
+      return newUnread;
     } finally {
       lock.release();
     }

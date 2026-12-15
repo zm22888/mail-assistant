@@ -41,7 +41,10 @@ export type IconName =
   | 'square'
   | 'squareCheck'
   | 'more'
-  | 'signature';
+  | 'signature'
+  | 'archive'
+  | 'keyboard'
+  | 'bell';
 
 export default function Icon({
   name,
@@ -301,6 +304,31 @@ export default function Icon({
         <>
           <Path d="M4 15.5c2.6 0 3.2-6.5 5.2-6.5 1.5 0 .9 4.6 2.6 4.6 1.1 0 1.5-2.4 2.8-2.4 1 0 1.1 1.9 2.4 1.9" {...common} />
           <Path d="M4 19.5h16" {...common} />
+        </>
+      ) : null}
+
+      {/* 归档箱 */}
+      {name === 'archive' ? (
+        <>
+          <Rect x="3" y="4.5" width="18" height="4.2" rx="1.4" {...common} />
+          <Path d="M4.8 8.7v9.6A2.2 2.2 0 0 0 7 20.5h10a2.2 2.2 0 0 0 2.2-2.2V8.7" {...common} />
+          <Path d="M9.8 13.4h4.4" {...common} />
+        </>
+      ) : null}
+
+      {/* 键盘快捷键 */}
+      {name === 'keyboard' ? (
+        <>
+          <Rect x="2.5" y="5.5" width="19" height="13" rx="2.4" {...common} />
+          <Path d="M6.5 10h.01M10 10h.01M13.5 10h.01M17 10h.01M6.5 13.5h.01M17 13.5h.01M9.5 14h5" {...common} strokeWidth={1.9} />
+        </>
+      ) : null}
+
+      {/* 通知铃铛 */}
+      {name === 'bell' ? (
+        <>
+          <Path d="M18 9.5a6 6 0 0 0-12 0c0 5.5-2.2 7.2-2.2 7.2h16.4S18 15 18 9.5Z" {...common} />
+          <Path d="M10.2 19.8a2 2 0 0 0 3.6 0" {...common} />
         </>
       ) : null}
     </Svg>

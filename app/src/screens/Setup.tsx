@@ -18,11 +18,13 @@ import {
   type ViewStyle,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { Api, saveSettings, type Account, type NewAccountInput, type Settings } from '../api';
+import { Api, saveSettings, type Account, type Folder, type NewAccountInput, type Settings } from '../api';
 import Icon from '../components/Icon';
 import { IconButton, SolidButton } from '../components/Buttons';
 import { ExportDialog, ImportDialog } from '../components/AccountTransfer';
 import SignatureDialog from '../components/SignatureDialog';
+import NotificationCard from '../components/NotificationCard';
+import OutlookOAuthPanel from '../components/OutlookOAuthPanel';
 import { fmtFullTime, font, hairline, radius, type Palette, type Shadows } from '../theme';
 import { useColors, useStyles, useTheme } from '../ThemeProvider';
 import { mergeSyncStatus, useSyncMonitor } from '../lib/useSyncMonitor';
@@ -381,11 +383,20 @@ export default function Setup({
   const [showSmtp, setShowSmtp] = useState(false);
   /** 最近一次点过的邮箱预设，仅用于高亮与显示注意事项 */
   const [presetKey, setPresetKey] = useState<string | null>(null);
+  const [outlookOAuthMode, setOutlookOAuthMode] = useState(false);
+  const [reauthAcc, setReauthAcc] = useState<Account | null>(null);
   const [accBusy, setAccBusy] = useState<null | 'test' | 'save'>(null);
   const [accMsg, setAccMsg] = useState<{ tone: Tone; text: string } | null>(null);
 
-  // 编辑已有账号的发信配置（POP3 账号只能发信靠这里补）
-  const [edit, setEdit] = useState<{ id: string; mode: 'smtp' | 'credential'; form: SmtpForm; password: string } | null>(null);
+  // 编辑已有账号的发信配置（POP3 账号只能发信靠这里补）与归档文件夹
+  const [edit, setEdit] = useState<{
+    id: string;
+    mode: 'smtp' | 'credential';
+    form: SmtpForm;
+    password: string;
+    archiveFolderId: string | null;
+  } | null>(null);
+  const [editFolders, setEditFolders] = useState<Folder[]>([]);
   const [editBusy, setEditBusy] = useState<null | 'test' | 'save'>(null);
   const [editMsg, setEditMsg] = useState<{ tone: Tone; text: string } | null>(null);
 
@@ -448,6 +459,7 @@ export default function Setup({
   /** 一键填好某家邮箱的收发服务器，用户只需补授权码 */
   function applyPreset(p: Preset) {
     setPresetKey(p.key);
+    setOutlookOAuthMode(p.key === 'outlook');
     setProtocol(p.protocol);
     setHost(p.host);
     setPort(p.port);
@@ -551,9 +563,16 @@ export default function Setup({
   }
 
   function startEdit(acc: Account, mode: 'smtp' | 'credential' = 'smtp') {
-    setEdit({ id: acc.id, mode, form: smtpFormFrom(acc), password: '' });
+    setEdit({ id: acc.id, mode, form: smtpFormFrom(acc), password: '', archiveFolderId: acc.archiveFolderId ?? null });
+    setEditFolders([]);
     setEditMsg(null);
     setAccMsg(null);
+    if (api && mode === 'smtp' && acc.protocol === 'imap') {
+      void api
+        .folders()
+        .then((all) => setEditFolders(all.filter((f) => f.accountId === acc.id)))
+        .catch(() => setEditFolders([]));
+    }
   }
 
   async function retrySync(account: Account) {
@@ -614,7 +633,9 @@ export default function Setup({
     setEditBusy('save');
     setEditMsg(null);
     try {
-      const patch = credentialOnly ? { password: edit.password.trim() } : smtpPatchFor(edit.form, edit.password);
+      const patch = credentialOnly
+        ? { password: edit.password.trim() }
+        : { ...smtpPatchFor(edit.form, edit.password), archiveFolderId: edit.archiveFolderId };
       const acc = await api.patchAccount(edit.id, patch);
       setEdit(null);
       await loadAccounts();
@@ -756,7 +777,8 @@ export default function Setup({
                             {a.name}
                           </Text>
                           <Text style={styles.accMeta} numberOfLines={1}>
-                            {a.protocol.toUpperCase()} · {a.host}:{a.port} · {a.username}
+                            {a.protocol.toUpperCase()}
+                            {a.authType === 'oauth_microsoft' ? ' · OAuth2' : ''} · {a.host}:{a.port} · {a.username}
                           </Text>
                           {a.canSend ? (
                             <Text style={styles.accSend} numberOfLines={1}>
@@ -815,9 +837,23 @@ export default function Setup({
                               ))}
                               {a.nextSyncAt ? <Text style={styles.accMeta}>下次重试 {fmtFullTime(a.nextSyncAt)}</Text> : null}
                               {a.syncErrorKind === 'auth' ? (
-                                <Pressable accessibilityRole="button" accessibilityLabel={`更新授权码 ${a.name}`} onPress={() => startEdit(a, 'credential')} style={styles.textBtn}>
-                                  <Text style={styles.textBtnLabel}>更新授权码</Text>
-                                </Pressable>
+                                a.authType === 'oauth_microsoft' ? (
+                                  <Pressable
+                                    accessibilityRole="button"
+                                    accessibilityLabel={`重新授权 ${a.name}`}
+                                    onPress={() => {
+                                      setEdit(null);
+                                      setReauthAcc(a);
+                                    }}
+                                    style={styles.textBtn}
+                                  >
+                                    <Text style={styles.textBtnLabel}>重新授权 Outlook</Text>
+                                  </Pressable>
+                                ) : (
+                                  <Pressable accessibilityRole="button" accessibilityLabel={`更新授权码 ${a.name}`} onPress={() => startEdit(a, 'credential')} style={styles.textBtn}>
+                                    <Text style={styles.textBtnLabel}>更新授权码</Text>
+                                  </Pressable>
+                                )
                               ) : (
                                 <Pressable accessibilityRole="button" accessibilityLabel={`重试同步 ${a.name}`} disabled={retrying !== null} onPress={() => void retrySync(a)} style={styles.textBtn}>
                                   <Text style={styles.textBtnLabel}>{retrying === a.id ? '正在请求同步' : '立即重试'}</Text>
@@ -826,6 +862,21 @@ export default function Setup({
                             </>
                           ) : null}
                         </View>
+                      ) : null}
+
+                      {reauthAcc?.id === a.id && api ? (
+                        <OutlookOAuthPanel
+                          api={api}
+                          reauthAccount={a}
+                          onCancel={() => setReauthAcc(null)}
+                          onSuccess={(updated) => {
+                            setReauthAcc(null);
+                            void loadAccounts();
+                            refreshSyncStatus();
+                            onAccountsChanged();
+                            setAccMsg({ tone: 'ok', text: `「${updated.name}」已重新完成 Outlook 授权并开始同步` });
+                          }}
+                        />
                       ) : null}
 
                       {edit?.id === a.id ? (
@@ -844,16 +895,69 @@ export default function Setup({
                                 value={edit.form}
                                 onChange={(patch) => setEdit((cur) => (cur ? { ...cur, form: { ...cur.form, ...patch } } : cur))}
                               />
+                              {a.protocol === 'imap' ? (
+                                <View style={{ gap: 6 }}>
+                                  <Text style={styles.fieldLabel}>归档文件夹（可选）</Text>
+                                  <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+                                    {[
+                                      { id: null as string | null, label: '自动识别（默认）' },
+                                      ...editFolders
+                                        .filter((f) => {
+                                          const su = (f.specialUse || '').toLowerCase();
+                                          return f.path.toUpperCase() !== 'INBOX' && !['\\sent', '\\drafts', '\\trash', '\\junk', '\\spam'].includes(su);
+                                        })
+                                        .map((f) => ({ id: f.id, label: f.path })),
+                                    ].map((opt) => {
+                                      const active = (edit.archiveFolderId ?? null) === opt.id;
+                                      return (
+                                        <Pressable
+                                          key={opt.id ?? '__auto__'}
+                                          accessibilityRole="button"
+                                          onPress={() => setEdit((cur) => (cur ? { ...cur, archiveFolderId: opt.id } : cur))}
+                                          style={[
+                                            styles.secondaryBtn,
+                                            { height: 28, paddingHorizontal: 10 },
+                                            active && { backgroundColor: colors.accentSoft, borderColor: colors.accent },
+                                          ]}
+                                        >
+                                          <Text style={[styles.secondaryText, { fontSize: 12 }, active && { color: colors.accent }]}>
+                                            {opt.label}
+                                          </Text>
+                                        </Pressable>
+                                      );
+                                    })}
+                                  </View>
+                                  <Text style={styles.fieldHint}>
+                                    按 E 或点「归档」时将邮件移入该目录；找不到归档目录时不会自动新建，可先在侧边栏新建文件夹再选这里。
+                                  </Text>
+                                </View>
+                              ) : null}
                             </>
                           ) : null}
-                          <Field
-                            label="授权码 / 密码"
-                            value={edit.password}
-                            onChangeText={(v) => setEdit((cur) => (cur ? { ...cur, password: v } : cur))}
-                            placeholder={edit.mode === 'credential' ? '新的授权码或应用专用密码' : '留空沿用原授权码'}
-                            secure
-                            hint={edit.mode === 'credential' ? '保存后会重新同步。使用同一授权码的发信通道也会采用新值。' : '填写新授权码会同时更新收信所用的凭据。'}
-                          />
+                          {a.authType === 'oauth_microsoft' ? (
+                            <View style={styles.row}>
+                              <Pressable
+                                accessibilityRole="button"
+                                onPress={() => {
+                                  setEdit(null);
+                                  setReauthAcc(a);
+                                }}
+                                style={styles.secondaryBtn}
+                              >
+                                <Text style={styles.secondaryText}>重新授权 Outlook OAuth</Text>
+                              </Pressable>
+                              <Text style={styles.fieldHint}>OAuth 账号不使用密码，令牌到期前由后端自动刷新。</Text>
+                            </View>
+                          ) : (
+                            <Field
+                              label="授权码 / 密码"
+                              value={edit.password}
+                              onChangeText={(v) => setEdit((cur) => (cur ? { ...cur, password: v } : cur))}
+                              placeholder={edit.mode === 'credential' ? '新的授权码或应用专用密码' : '留空沿用原授权码'}
+                              secure
+                              hint={edit.mode === 'credential' ? '保存后会重新同步。使用同一授权码的发信通道也会采用新值。' : '填写新授权码会同时更新收信所用的凭据。'}
+                            />
+                          )}
                           <View style={styles.row}>
                             {edit.mode === 'smtp' ? (
                               <SolidButton
@@ -923,8 +1027,38 @@ export default function Setup({
                       ))}
                     </View>
                     {activePreset?.note ? <Text style={styles.presetNote}>{activePreset.note}</Text> : null}
+                    {presetKey === 'outlook' ? (
+                      <Segmented
+                        value={outlookOAuthMode ? 'oauth' : 'password'}
+                        onChange={(v) => setOutlookOAuthMode(v === 'oauth')}
+                        options={[
+                          { value: 'oauth', label: 'OAuth 设备码登录（推荐）' },
+                          { value: 'password', label: '密码 / 旧版认证' },
+                        ]}
+                      />
+                    ) : null}
                   </View>
 
+                  {presetKey === 'outlook' && outlookOAuthMode ? (
+                    <OutlookOAuthPanel
+                      api={api}
+                      onCancel={() => {
+                        setAdding(false);
+                        setOutlookOAuthMode(false);
+                        setPresetKey(null);
+                      }}
+                      onSuccess={(created) => {
+                        setAdding(false);
+                        setOutlookOAuthMode(false);
+                        setPresetKey(null);
+                        void loadAccounts();
+                        refreshSyncStatus();
+                        onAccountsChanged();
+                        setAccMsg({ tone: 'ok', text: `已通过 OAuth2 添加「${created.name}」，正在后台首次同步` });
+                      }}
+                    />
+                  ) : (
+                    <>
                   <View style={styles.row}>
                     <View style={{ flex: 1, gap: 5 }}>
                       <Text style={styles.fieldLabel}>协议</Text>
@@ -1032,6 +1166,8 @@ export default function Setup({
                       {accMsg.text}
                     </Text>
                   ) : null}
+                    </>
+                  )}
                 </View>
               ) : (
                 <View style={styles.row}>
@@ -1077,6 +1213,8 @@ export default function Setup({
               )
             ) : null}
           </Card>
+
+          {api ? <NotificationCard api={api} accounts={accounts} /> : null}
 
           <Text style={styles.footnote}>邮件助理 v0.1.0 · 邮件聚在本机后端，可收可发；已读与星标会同步回邮箱。</Text>
         </View>

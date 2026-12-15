@@ -11,6 +11,14 @@ export const accounts = sqliteTable('accounts', {
   acceptInvalidTls: integer('accept_invalid_tls', { mode: 'boolean' }).notNull().default(false),
   username: text('username').notNull(),
   passwordEnc: text('password_enc').notNull(),
+  /** 认证方式：password（授权码/密码）| oauth_microsoft（Microsoft Entra XOAUTH2） */
+  authType: text('auth_type').notNull().default('password'),
+  oauthClientId: text('oauth_client_id'),
+  oauthTenant: text('oauth_tenant'),
+  oauthAccessTokenEnc: text('oauth_access_token_enc'),
+  oauthRefreshTokenEnc: text('oauth_refresh_token_enc'),
+  oauthExpiresAt: integer('oauth_expires_at'),
+  oauthScope: text('oauth_scope'),
   /**
    * 发信（SMTP）配置。host 为空表示该账号尚未配置发信能力。
    * smtp_username 为空时复用上面的 username（QQ / 163 的授权码收发通用）。
@@ -28,6 +36,8 @@ export const accounts = sqliteTable('accounts', {
    * （回复时插在引文之前）。为空表示这个账号不加签名。
    */
   signature: text('signature'),
+  /** 手动指定的归档文件夹 ID；为空时自动匹配 \Archive 或名为 Archive/归档 的文件夹 */
+  archiveFolderId: text('archive_folder_id'),
   /**
    * 中转场景下的 TLS 服务器名：host 指向中转机（如海外 VPS）时，TLS 握手的 SNI
    * 与证书校验仍要用真实服务商域名（如 imap.gmail.com），否则证书对不上。
@@ -162,3 +172,27 @@ export const sends = sqliteTable('sends', {
 
 export type DraftRow = typeof drafts.$inferSelect;
 export type SendRow = typeof sends.$inferSelect;
+
+/** 全局应用配置（KV 存储，敏感项用 AES-256-GCM 加密后写入 value） */
+export const appSettings = sqliteTable('app_settings', {
+  key: text('key').primaryKey(),
+  value: text('value').notNull(),
+  updatedAt: integer('updated_at').notNull(),
+});
+
+/** 通知去重日志：按 RFC Message-ID 或本地邮件 ID 记录，防止重启或 UIDVALIDITY 重建重复推送 */
+export const notifyLog = sqliteTable(
+  'notify_log',
+  {
+    dedupeKey: text('dedupe_key').primaryKey(),
+    accountId: text('account_id').notNull(),
+    messageId: text('message_id'),
+    title: text('title').notNull(),
+    body: text('body'),
+    createdAt: integer('created_at').notNull(),
+  },
+  (t) => [index('notify_log_created_idx').on(t.createdAt)],
+);
+
+export type AppSettingRow = typeof appSettings.$inferSelect;
+export type NotifyLogRow = typeof notifyLog.$inferSelect;

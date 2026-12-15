@@ -8,7 +8,7 @@
  *     localStorage 的 origin 保持稳定（端口固定，占用时顺延并记住）。
  *  3. 后端仍在 NAS 上，由应用内设置页配置地址，桌面端只负责窗口 / 托盘 / 外链。
  */
-const { app, BrowserWindow, Tray, Menu, shell, nativeImage, nativeTheme } = require('electron');
+const { app, BrowserWindow, Tray, Menu, Notification, shell, nativeImage, nativeTheme } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
 const http = require('node:http');
@@ -149,6 +149,56 @@ function startStaticServer() {
             writeConfig({ theme: mode, themePinned: pinned });
           } catch {
             /* 窗口已销毁时忽略 */
+          }
+          res.writeHead(204).end();
+          return;
+        }
+        // 桌面原生系统通知（由渲染层检测到新邮件事件时 POST 触发）
+        if (reqUrl.pathname === '/__shell/notify' && req.method === 'POST') {
+          let raw = '';
+          req.on('data', (chunk) => {
+            if (raw.length < 16_384) raw += chunk.toString('utf8');
+          });
+          req.on('end', () => {
+            try {
+              const payload = raw ? JSON.parse(raw) : {};
+              const title = String(payload.title || '邮件助理').slice(0, 120);
+              const body = String(payload.body || '').slice(0, 240);
+              const messageId = typeof payload.messageId === 'string' && payload.messageId ? payload.messageId : null;
+              if (Notification.isSupported()) {
+                const n = new Notification({
+                  title,
+                  body,
+                  icon: fs.existsSync(APP_ICON) ? APP_ICON : undefined,
+                });
+                n.on('click', () => {
+                  if (win && !win.isDestroyed()) {
+                    if (win.isMinimized()) win.restore();
+                    win.show();
+                    win.focus();
+                    if (messageId) {
+                      void win.webContents
+                        .executeJavaScript(`window.__mailOpenMessage && window.__mailOpenMessage(${JSON.stringify(messageId)})`)
+                        .catch(() => {});
+                    }
+                  }
+                });
+                n.show();
+              }
+            } catch {
+              /* 忽略畸形载荷 */
+            }
+            res.writeHead(204).end();
+          });
+          return;
+        }
+        // 托盘未读数提示更新
+        if (reqUrl.pathname === '/__shell/badge') {
+          const unread = Math.max(0, Math.trunc(Number(reqUrl.searchParams.get('unread')) || 0));
+          try {
+            if (tray) tray.setToolTip(unread > 0 ? `邮件助理（${unread} 封未读）` : '邮件助理');
+          } catch {
+            /* 托盘未创建时忽略 */
           }
           res.writeHead(204).end();
           return;

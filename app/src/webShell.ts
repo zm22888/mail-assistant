@@ -136,3 +136,86 @@ export function applyShellTheme(mode: ThemeMode, pinned = true) {
     void fetch(`/__shell/theme?m=${mode}&pin=${pinned ? '1' : '0'}`, { method: 'POST' }).catch(() => {});
   }
 }
+
+export function isElectronApp(): boolean {
+  return Platform.OS === 'web' && isElectron();
+}
+
+function isLocalShell(): boolean {
+  if (Platform.OS !== 'web') return false;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const loc = (globalThis as any).location as Location | undefined;
+  return Boolean(isElectron() && loc && loc.protocol === 'http:' && /^127\.0\.0\.1|^localhost/.test(loc.hostname));
+}
+
+/** 推送桌面端原生通知（Electron 走 /__shell/notify；普通浏览器走 Web Notification API） */
+export function showDesktopNotification(
+  ev: { title: string; body: string; messageId?: string | null },
+  onOpenMessage?: (id: string) => void,
+): void {
+  if (Platform.OS !== 'web') return;
+  if (isLocalShell()) {
+    void fetch('/__shell/notify', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(ev),
+    }).catch(() => {});
+    return;
+  }
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const g = globalThis as any;
+    if (typeof g.Notification === 'function' && g.Notification.permission === 'granted') {
+      const n = new g.Notification(ev.title, { body: ev.body });
+      n.onclick = () => {
+        try {
+          g.window?.focus?.();
+        } catch {
+          /* ignore */
+        }
+        if (ev.messageId) onOpenMessage?.(ev.messageId);
+      };
+    }
+  } catch {
+    /* 浏览器不支持通知时静默跳过 */
+  }
+}
+
+export function browserNotificationPermission(): 'unsupported' | 'electron' | 'default' | 'granted' | 'denied' {
+  if (Platform.OS !== 'web') return 'unsupported';
+  if (isLocalShell()) return 'electron';
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const g = globalThis as any;
+  if (typeof g.Notification !== 'function') return 'unsupported';
+  return g.Notification.permission || 'default';
+}
+
+export async function requestBrowserNotificationPermission(): Promise<'granted' | 'denied' | 'default' | 'unsupported'> {
+  if (Platform.OS !== 'web') return 'unsupported';
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const g = globalThis as any;
+  if (typeof g.Notification !== 'function') return 'unsupported';
+  return (await g.Notification.requestPermission()) as 'granted' | 'denied' | 'default';
+}
+
+/** 更新托盘未读提示与浏览器标签页未读数 */
+export function updateDesktopBadge(unread: number): void {
+  const d = doc();
+  if (!d) return;
+  const n = Math.max(0, Math.trunc(unread || 0));
+  d.title = n > 0 ? `(${n}) 邮件助理` : '邮件助理';
+  if (isLocalShell()) {
+    void fetch(`/__shell/badge?unread=${n}`, { method: 'POST' }).catch(() => {});
+  }
+}
+
+/** 注册来自 Electron 通知点击的「打开邮件」回调 */
+export function registerShellOpenMessage(handler: (id: string) => void): () => void {
+  if (Platform.OS !== 'web') return () => {};
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const g = globalThis as any;
+  g.__mailOpenMessage = handler;
+  return () => {
+    if (g.__mailOpenMessage === handler) delete g.__mailOpenMessage;
+  };
+}

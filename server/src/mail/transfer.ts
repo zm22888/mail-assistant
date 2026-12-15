@@ -36,6 +36,11 @@ export interface TransferAccount {
   acceptInvalidTls: boolean;
   username: string;
   password: string;
+  authType?: 'password' | 'oauth_microsoft';
+  oauthClientId?: string | null;
+  oauthTenant?: string | null;
+  oauthScope?: string | null;
+  oauthRefreshToken?: string | null;
   smtpHost: string | null;
   smtpPort: number | null;
   smtpSecure: boolean | null;
@@ -115,11 +120,23 @@ function decryptBody(cipher: ExportedPayload['cipher'], passphrase: string): Buf
 
 /** 行 → 可导出的结构；解不开密码的账号不中断导出，交给 warnings 说明 */
 export function rowToTransfer(r: AccountRow, warnings: string[]): TransferAccount {
+  const authType = r.authType === 'oauth_microsoft' ? 'oauth_microsoft' : 'password';
   let password = '';
-  try {
-    password = decryptSecret(r.passwordEnc);
-  } catch {
-    warnings.push(`「${r.name}」的授权码在本机解不开（ENCRYPTION_KEY 换过？），已按「需重新填授权码」导出`);
+  let oauthRefreshToken: string | null = null;
+  if (authType === 'oauth_microsoft') {
+    if (r.oauthRefreshTokenEnc) {
+      try {
+        oauthRefreshToken = decryptSecret(r.oauthRefreshTokenEnc);
+      } catch {
+        warnings.push(`「${r.name}」的 OAuth 刷新令牌在本机解不开，导入后需重新授权`);
+      }
+    }
+  } else {
+    try {
+      password = decryptSecret(r.passwordEnc);
+    } catch {
+      warnings.push(`「${r.name}」的授权码在本机解不开（ENCRYPTION_KEY 换过？），已按「需重新填授权码」导出`);
+    }
   }
   return {
     name: r.name,
@@ -130,6 +147,15 @@ export function rowToTransfer(r: AccountRow, warnings: string[]): TransferAccoun
     acceptInvalidTls: !!r.acceptInvalidTls,
     username: r.username,
     password,
+    ...(authType === 'oauth_microsoft'
+      ? {
+          authType,
+          oauthClientId: r.oauthClientId ?? null,
+          oauthTenant: r.oauthTenant ?? null,
+          oauthScope: r.oauthScope ?? null,
+          oauthRefreshToken,
+        }
+      : {}),
     smtpHost: r.smtpHost ?? null,
     smtpPort: r.smtpPort ?? null,
     smtpSecure: r.smtpSecure ?? null,
@@ -259,6 +285,7 @@ export function normalizeImported(input: unknown, index: number): TransferAccoun
   const typedFrom = str(o.fromAddr);
   const fromAddr = typedFrom ? completeFromAddr(typedFrom, username, fixedHost) : null;
 
+  const authType = o.authType === 'oauth_microsoft' ? 'oauth_microsoft' : 'password';
   return {
     name: (str(o.name) || username).slice(0, 80),
     protocol,
@@ -268,6 +295,15 @@ export function normalizeImported(input: unknown, index: number): TransferAccoun
     acceptInvalidTls: bool(o.acceptInvalidTls, false),
     username,
     password,
+    ...(authType === 'oauth_microsoft'
+      ? {
+          authType,
+          oauthClientId: nullableStr(o.oauthClientId),
+          oauthTenant: nullableStr(o.oauthTenant),
+          oauthScope: nullableStr(o.oauthScope),
+          oauthRefreshToken: nullableStr(o.oauthRefreshToken),
+        }
+      : {}),
     smtpHost,
     smtpPort,
     smtpSecure,
@@ -295,6 +331,10 @@ export function insertValuesOf(a: TransferAccount) {
     secure: a.secure,
     acceptInvalidTls: a.acceptInvalidTls,
     username: a.username,
+    authType: a.authType === 'oauth_microsoft' ? 'oauth_microsoft' : 'password',
+    oauthClientId: a.oauthClientId ?? null,
+    oauthTenant: a.oauthTenant ?? null,
+    oauthScope: a.oauthScope ?? null,
     smtpHost: a.smtpHost,
     smtpPort: a.smtpPort,
     smtpSecure: a.smtpSecure,

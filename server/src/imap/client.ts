@@ -19,7 +19,9 @@ function buildClient(cfg: ImapAccountConfig): ImapFlow {
     host: cfg.host,
     port: cfg.port,
     secure: cfg.secure,
-    auth: { user: cfg.username, pass: cfg.password },
+    auth: cfg.accessToken
+      ? { user: cfg.username, accessToken: cfg.accessToken }
+      : { user: cfg.username, pass: cfg.password },
     logger: false,
     tls: {
       rejectUnauthorized: !cfg.acceptInvalidTls,

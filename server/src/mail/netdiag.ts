@@ -19,10 +19,11 @@ function msgOf(err: unknown): string {
 export type SyncErrorKind = 'auth' | 'network' | 'other';
 
 export function classifySyncError(err: unknown): SyncErrorKind {
-  const info = err as { authenticationFailed?: boolean; serverResponseCode?: string; cause?: unknown } | null;
+  const info = err as { kind?: SyncErrorKind; authenticationFailed?: boolean; serverResponseCode?: string; cause?: unknown } | null;
+  if (info?.kind === 'auth' || info?.kind === 'network') return info.kind;
   const text = `${msgOf(err)} ${codeOf(err)} ${info?.serverResponseCode ?? ''}`;
   if (info?.authenticationFailed ||
-      /AUTHENTICATIONFAILED|Authorization failed|Invalid credentials|LOGIN failed|authentication failed|auth fail|登录失败|认证失败|授权码.*失效/i.test(text)) {
+      /AUTHENTICATIONFAILED|Authorization failed|Invalid credentials|LOGIN failed|authentication failed|auth fail|invalid_grant|登录失败|认证失败|授权码.*失效|重新授权/i.test(text)) {
     return 'auth';
   }
   if (/ECONNRESET|ECONNREFUSED|ECONNABORTED|ETIMEDOUT|ETIMEOUT|ENETUNREACH|EHOSTUNREACH|EAI_AGAIN|EPIPE|NoConnection|SocketTimeout|timed? ?out|timeout|connection (?:closed|lost)|socket (?:hang up|closed)|超时|连接.*断开/i.test(text)) {

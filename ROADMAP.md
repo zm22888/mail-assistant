@@ -95,6 +95,13 @@
 
 根据日常使用反馈选一条先做。每天处理邮件步骤太多时，可优先增加归档快捷键或常用视图。某个实际邮箱无法接入时，再针对该服务的登录方式验证 OAuth。确实需要主动提醒时，先确定哪类邮件和哪个端要接收通知，再设计触发和去重。
 
+### 已实现（阶段 5：归档快捷键 / 通知推送 / Outlook OAuth）
+
+- **一键归档与效率快捷键**：后端 `POST /api/messages/batch` 新增 `archive`（优先用账号指定的 `archiveFolderId`，其次 `\Archive` / `Archive` / `归档`，Gmail 兜底 `\All`；缺失目录不自动新建并给出提示；收件箱视图自动排除归档目录）。Web / Electron 桌面端支持 `j`/`k`/`e`/`#`/`s`/`u`/`Shift+U`/`r`/`a`/`f`/`c`/`/`/`g+i|u|s|t|d`/`?` 与写信 `Ctrl/Cmd+Enter`、`Ctrl/Cmd+S`，输入框打字时自动屏蔽单键。
+- **通知推送**：同步引擎在非首次同步捕获收件箱新未读邮件，经 `notify_log` 按 RFC `Message-ID` 去重、支持账号筛选、免打扰时段与超阈值合并。服务端支持 Bark（iOS 零成本锁屏推送）与通用 JSON Webhook（配置 AES-256-GCM 加密落盘）；Electron 桌面端接入 `/__shell/notify` 原生系统通知（点击直达原邮件）与 `/__shell/badge` 托盘未读提示，浏览器端支持 Web Notification API。
+- **Outlook OAuth2（设备码登录）**：支持 Microsoft Entra Device Code Flow（免回调域名、免 Client Secret），后端接入 `imapflow` / `nodemailer` XOAUTH2 与按账号单飞刷新锁，`invalid_grant` 自动暂停重试并提示重新授权；账号导入导出兼容 OAuth 配置。
+- **暂缓项**：晨报 AI 汇总、Gmail OAuth（维持应用专用密码）与原生 iOS APNs（暂用 Bark 替代）。
+
 ## 第一轮怎么一起做
 
 建议先交付一个可独立验收的小改动：**同一发送标识并发请求只进入一次 SMTP 流程**。
