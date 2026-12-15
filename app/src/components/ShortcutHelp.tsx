@@ -35,6 +35,7 @@ const GROUPS: { title: string; items: { keys: string[]; desc: string }[] }[] = [
       { keys: ['G', 'S'], desc: '星标' },
       { keys: ['G', 'T'], desc: '已发送' },
       { keys: ['G', 'D'], desc: '草稿' },
+      { keys: ['G', 'B'], desc: '每日晨报' },
     ],
   },
   {

@@ -24,7 +24,9 @@ import { IconButton, SolidButton } from '../components/Buttons';
 import { ExportDialog, ImportDialog } from '../components/AccountTransfer';
 import SignatureDialog from '../components/SignatureDialog';
 import NotificationCard from '../components/NotificationCard';
+import BriefingCard from '../components/BriefingCard';
 import OutlookOAuthPanel from '../components/OutlookOAuthPanel';
+import GmailOAuthPanel from '../components/GmailOAuthPanel';
 import { fmtFullTime, font, hairline, radius, type Palette, type Shadows } from '../theme';
 import { useColors, useStyles, useTheme } from '../ThemeProvider';
 import { mergeSyncStatus, useSyncMonitor } from '../lib/useSyncMonitor';
@@ -116,8 +118,8 @@ const PRESETS: Preset[] = [
     secure: true,
     smtp: { host: 'smtp.gmail.com', port: '465', secure: true },
     note:
-      '收信国内可直连（imap.gmail.com:993 实测通）。密码必须用两步验证后生成的「应用专用密码」，不能用登录密码。' +
-      '发信的 465/587/25 三个端口在国内被封，要用它发信必须中转：发信服务器改成海外中转机，TLS 服务器名填 smtp.gmail.com。',
+      '支持标准 OAuth2 授权登录（推荐）或两步验证「应用专用密码」。收信国内可直连（imap.gmail.com:993）；' +
+      '发信的 465/587/25 端口在国内常被阻断，如需发信可在高级选项配置海外中转机（TLS 服务器名填 smtp.gmail.com）。',
   },
   {
     key: 'qq',
@@ -384,6 +386,7 @@ export default function Setup({
   /** 最近一次点过的邮箱预设，仅用于高亮与显示注意事项 */
   const [presetKey, setPresetKey] = useState<string | null>(null);
   const [outlookOAuthMode, setOutlookOAuthMode] = useState(false);
+  const [gmailOAuthMode, setGmailOAuthMode] = useState(false);
   const [reauthAcc, setReauthAcc] = useState<Account | null>(null);
   const [accBusy, setAccBusy] = useState<null | 'test' | 'save'>(null);
   const [accMsg, setAccMsg] = useState<{ tone: Tone; text: string } | null>(null);
@@ -460,6 +463,7 @@ export default function Setup({
   function applyPreset(p: Preset) {
     setPresetKey(p.key);
     setOutlookOAuthMode(p.key === 'outlook');
+    setGmailOAuthMode(p.key === 'gmail');
     setProtocol(p.protocol);
     setHost(p.host);
     setPort(p.port);
@@ -778,7 +782,7 @@ export default function Setup({
                           </Text>
                           <Text style={styles.accMeta} numberOfLines={1}>
                             {a.protocol.toUpperCase()}
-                            {a.authType === 'oauth_microsoft' ? ' · OAuth2' : ''} · {a.host}:{a.port} · {a.username}
+                            {a.authType === 'oauth_microsoft' || a.authType === 'oauth_google' ? ' · OAuth2' : ''} · {a.host}:{a.port} · {a.username}
                           </Text>
                           {a.canSend ? (
                             <Text style={styles.accSend} numberOfLines={1}>
@@ -837,7 +841,7 @@ export default function Setup({
                               ))}
                               {a.nextSyncAt ? <Text style={styles.accMeta}>下次重试 {fmtFullTime(a.nextSyncAt)}</Text> : null}
                               {a.syncErrorKind === 'auth' ? (
-                                a.authType === 'oauth_microsoft' ? (
+                                a.authType === 'oauth_microsoft' || a.authType === 'oauth_google' ? (
                                   <Pressable
                                     accessibilityRole="button"
                                     accessibilityLabel={`重新授权 ${a.name}`}
@@ -847,7 +851,9 @@ export default function Setup({
                                     }}
                                     style={styles.textBtn}
                                   >
-                                    <Text style={styles.textBtnLabel}>重新授权 Outlook</Text>
+                                    <Text style={styles.textBtnLabel}>
+                                      {a.authType === 'oauth_google' ? '重新授权 Gmail' : '重新授权 Outlook'}
+                                    </Text>
                                   </Pressable>
                                 ) : (
                                   <Pressable accessibilityRole="button" accessibilityLabel={`更新授权码 ${a.name}`} onPress={() => startEdit(a, 'credential')} style={styles.textBtn}>
@@ -865,18 +871,33 @@ export default function Setup({
                       ) : null}
 
                       {reauthAcc?.id === a.id && api ? (
-                        <OutlookOAuthPanel
-                          api={api}
-                          reauthAccount={a}
-                          onCancel={() => setReauthAcc(null)}
-                          onSuccess={(updated) => {
-                            setReauthAcc(null);
-                            void loadAccounts();
-                            refreshSyncStatus();
-                            onAccountsChanged();
-                            setAccMsg({ tone: 'ok', text: `「${updated.name}」已重新完成 Outlook 授权并开始同步` });
-                          }}
-                        />
+                        a.authType === 'oauth_google' ? (
+                          <GmailOAuthPanel
+                            api={api}
+                            reauthAccount={a}
+                            onCancel={() => setReauthAcc(null)}
+                            onSuccess={(updated) => {
+                              setReauthAcc(null);
+                              void loadAccounts();
+                              refreshSyncStatus();
+                              onAccountsChanged();
+                              setAccMsg({ tone: 'ok', text: `「${updated.name}」已重新完成 Gmail 授权并开始同步` });
+                            }}
+                          />
+                        ) : (
+                          <OutlookOAuthPanel
+                            api={api}
+                            reauthAccount={a}
+                            onCancel={() => setReauthAcc(null)}
+                            onSuccess={(updated) => {
+                              setReauthAcc(null);
+                              void loadAccounts();
+                              refreshSyncStatus();
+                              onAccountsChanged();
+                              setAccMsg({ tone: 'ok', text: `「${updated.name}」已重新完成 Outlook 授权并开始同步` });
+                            }}
+                          />
+                        )
                       ) : null}
 
                       {edit?.id === a.id ? (
@@ -934,7 +955,7 @@ export default function Setup({
                               ) : null}
                             </>
                           ) : null}
-                          {a.authType === 'oauth_microsoft' ? (
+                          {a.authType === 'oauth_microsoft' || a.authType === 'oauth_google' ? (
                             <View style={styles.row}>
                               <Pressable
                                 accessibilityRole="button"
@@ -944,7 +965,9 @@ export default function Setup({
                                 }}
                                 style={styles.secondaryBtn}
                               >
-                                <Text style={styles.secondaryText}>重新授权 Outlook OAuth</Text>
+                                <Text style={styles.secondaryText}>
+                                  {a.authType === 'oauth_google' ? '重新授权 Gmail OAuth' : '重新授权 Outlook OAuth'}
+                                </Text>
                               </Pressable>
                               <Text style={styles.fieldHint}>OAuth 账号不使用密码，令牌到期前由后端自动刷新。</Text>
                             </View>
@@ -1037,6 +1060,16 @@ export default function Setup({
                         ]}
                       />
                     ) : null}
+                    {presetKey === 'gmail' ? (
+                      <Segmented
+                        value={gmailOAuthMode ? 'oauth' : 'password'}
+                        onChange={(v) => setGmailOAuthMode(v === 'oauth')}
+                        options={[
+                          { value: 'oauth', label: 'OAuth2 授权登录（推荐）' },
+                          { value: 'password', label: '应用专用密码' },
+                        ]}
+                      />
+                    ) : null}
                   </View>
 
                   {presetKey === 'outlook' && outlookOAuthMode ? (
@@ -1055,6 +1088,24 @@ export default function Setup({
                         refreshSyncStatus();
                         onAccountsChanged();
                         setAccMsg({ tone: 'ok', text: `已通过 OAuth2 添加「${created.name}」，正在后台首次同步` });
+                      }}
+                    />
+                  ) : presetKey === 'gmail' && gmailOAuthMode ? (
+                    <GmailOAuthPanel
+                      api={api}
+                      onCancel={() => {
+                        setAdding(false);
+                        setGmailOAuthMode(false);
+                        setPresetKey(null);
+                      }}
+                      onSuccess={(created) => {
+                        setAdding(false);
+                        setGmailOAuthMode(false);
+                        setPresetKey(null);
+                        void loadAccounts();
+                        refreshSyncStatus();
+                        onAccountsChanged();
+                        setAccMsg({ tone: 'ok', text: `已通过 Gmail OAuth2 添加「${created.name}」，正在后台首次同步` });
                       }}
                     />
                   ) : (
@@ -1215,6 +1266,7 @@ export default function Setup({
           </Card>
 
           {api ? <NotificationCard api={api} accounts={accounts} /> : null}
+          {api ? <BriefingCard api={api} accounts={accounts} /> : null}
 
           <Text style={styles.footnote}>邮件助理 v0.1.0 · 邮件聚在本机后端，可收可发；已读与星标会同步回邮箱。</Text>
         </View>

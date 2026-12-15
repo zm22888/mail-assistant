@@ -209,7 +209,7 @@ async function sendBark(barkUrl: string, title: string, body: string, fetchImpl:
 async function sendWebhook(
   webhookUrl: string,
   payload: {
-    event: 'new_mail' | 'test';
+    event: 'new_mail' | 'briefing' | 'test';
     title: string;
     body: string;
     count: number;
@@ -413,4 +413,73 @@ export async function sendTestNotification(
 
   const externalFailed = (channels.bark && !channels.bark.ok) || (channels.webhook && !channels.webhook.ok);
   return { ok: !externalFailed, channels };
+}
+
+/** 将生成的每日晨报复用到已配置的推送通道（Bark / Webhook / 桌面事件） */
+export async function dispatchBriefingNotification(
+  payload: {
+    title: string;
+    body: string;
+    count: number;
+    messages?: { id: string; subject: string; from: string; date: number | null }[];
+  },
+  opts: { fetchImpl?: typeof fetch } = {},
+): Promise<{ pushed: boolean; errors: string[] }> {
+  const cfg = getNotificationSettings();
+  const nowMs = Date.now();
+  const fetchImpl = opts.fetchImpl ?? fetch;
+  const errors: string[] = [];
+  let pushed = false;
+
+  if (cfg.desktopEnabled) {
+    eventSeq += 1;
+    latestEvent = {
+      seq: eventSeq,
+      createdAt: nowMs,
+      title: payload.title,
+      body: payload.body,
+      count: payload.count,
+      messageId: payload.messages?.[0]?.id ?? null,
+      accountId: '',
+    };
+    pushed = true;
+  }
+
+  if (cfg.barkUrl) {
+    try {
+      await sendBark(cfg.barkUrl, payload.title, payload.body, fetchImpl);
+      pushed = true;
+    } catch (err) {
+      const msg = `Bark 推送晨报失败: ${err instanceof Error ? err.message : String(err)}`;
+      errors.push(msg);
+      console.warn(`[briefing] ${msg}`);
+    }
+  }
+
+  if (cfg.webhookUrl) {
+    try {
+      await sendWebhook(
+        cfg.webhookUrl,
+        {
+          event: 'briefing',
+          title: payload.title,
+          body: payload.body,
+          count: payload.count,
+          accountId: '',
+          accountName: '每日晨报',
+          messageId: payload.messages?.[0]?.id ?? null,
+          messages: payload.messages ?? [],
+          timestamp: nowMs,
+        },
+        fetchImpl,
+      );
+      pushed = true;
+    } catch (err) {
+      const msg = `Webhook 推送晨报失败: ${err instanceof Error ? err.message : String(err)}`;
+      errors.push(msg);
+      console.warn(`[briefing] ${msg}`);
+    }
+  }
+
+  return { pushed, errors };
 }

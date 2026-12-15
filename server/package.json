@@ -13,7 +13,7 @@
     "typecheck": "tsc --noEmit",
     "smoke": "node scripts/smoke-test.mjs",
     "smtp:diag": "node scripts/smtp-diag.cjs",
-    "regression": "tsx scripts/regression-check.ts && tsx scripts/sync-reconcile-check.ts && tsx scripts/fts-check.ts && tsx scripts/pop3-check.ts && tsx scripts/smtp-check.ts && tsx scripts/folders-batch-check.ts && tsx scripts/archive-check.ts && tsx scripts/notify-check.ts && tsx scripts/oauth-check.ts && tsx scripts/transfer-check.ts && tsx scripts/signature-check.ts && tsx scripts/pagination-check.ts",
+    "regression": "tsx scripts/regression-check.ts && tsx scripts/sync-reconcile-check.ts && tsx scripts/fts-check.ts && tsx scripts/pop3-check.ts && tsx scripts/smtp-check.ts && tsx scripts/folders-batch-check.ts && tsx scripts/archive-check.ts && tsx scripts/notify-check.ts && tsx scripts/briefing-check.ts && tsx scripts/oauth-check.ts && tsx scripts/transfer-check.ts && tsx scripts/signature-check.ts && tsx scripts/pagination-check.ts",
     "reindex": "tsx scripts/reindex.ts"
   },
   "dependencies": {

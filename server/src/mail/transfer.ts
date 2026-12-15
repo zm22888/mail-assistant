@@ -36,8 +36,9 @@ export interface TransferAccount {
   acceptInvalidTls: boolean;
   username: string;
   password: string;
-  authType?: 'password' | 'oauth_microsoft';
+  authType?: 'password' | 'oauth_microsoft' | 'oauth_google';
   oauthClientId?: string | null;
+  oauthClientSecret?: string | null;
   oauthTenant?: string | null;
   oauthScope?: string | null;
   oauthRefreshToken?: string | null;
@@ -120,15 +121,24 @@ function decryptBody(cipher: ExportedPayload['cipher'], passphrase: string): Buf
 
 /** 行 → 可导出的结构；解不开密码的账号不中断导出，交给 warnings 说明 */
 export function rowToTransfer(r: AccountRow, warnings: string[]): TransferAccount {
-  const authType = r.authType === 'oauth_microsoft' ? 'oauth_microsoft' : 'password';
+  const authType =
+    r.authType === 'oauth_microsoft' || r.authType === 'oauth_google' ? r.authType : 'password';
   let password = '';
   let oauthRefreshToken: string | null = null;
-  if (authType === 'oauth_microsoft') {
+  let oauthClientSecret: string | null = null;
+  if (authType !== 'password') {
     if (r.oauthRefreshTokenEnc) {
       try {
         oauthRefreshToken = decryptSecret(r.oauthRefreshTokenEnc);
       } catch {
         warnings.push(`「${r.name}」的 OAuth 刷新令牌在本机解不开，导入后需重新授权`);
+      }
+    }
+    if (r.oauthClientSecretEnc) {
+      try {
+        oauthClientSecret = decryptSecret(r.oauthClientSecretEnc);
+      } catch {
+        warnings.push(`「${r.name}」的 OAuth Client Secret 在本机解不开，导入后需重新授权`);
       }
     }
   } else {
@@ -147,10 +157,11 @@ export function rowToTransfer(r: AccountRow, warnings: string[]): TransferAccoun
     acceptInvalidTls: !!r.acceptInvalidTls,
     username: r.username,
     password,
-    ...(authType === 'oauth_microsoft'
+    ...(authType !== 'password'
       ? {
           authType,
           oauthClientId: r.oauthClientId ?? null,
+          ...(oauthClientSecret ? { oauthClientSecret } : {}),
           oauthTenant: r.oauthTenant ?? null,
           oauthScope: r.oauthScope ?? null,
           oauthRefreshToken,
@@ -285,7 +296,8 @@ export function normalizeImported(input: unknown, index: number): TransferAccoun
   const typedFrom = str(o.fromAddr);
   const fromAddr = typedFrom ? completeFromAddr(typedFrom, username, fixedHost) : null;
 
-  const authType = o.authType === 'oauth_microsoft' ? 'oauth_microsoft' : 'password';
+  const authType =
+    o.authType === 'oauth_microsoft' || o.authType === 'oauth_google' ? o.authType : 'password';
   return {
     name: (str(o.name) || username).slice(0, 80),
     protocol,
@@ -295,10 +307,11 @@ export function normalizeImported(input: unknown, index: number): TransferAccoun
     acceptInvalidTls: bool(o.acceptInvalidTls, false),
     username,
     password,
-    ...(authType === 'oauth_microsoft'
+    ...(authType !== 'password'
       ? {
           authType,
           oauthClientId: nullableStr(o.oauthClientId),
+          oauthClientSecret: nullableStr(o.oauthClientSecret),
           oauthTenant: nullableStr(o.oauthTenant),
           oauthScope: nullableStr(o.oauthScope),
           oauthRefreshToken: nullableStr(o.oauthRefreshToken),
@@ -331,7 +344,7 @@ export function insertValuesOf(a: TransferAccount) {
     secure: a.secure,
     acceptInvalidTls: a.acceptInvalidTls,
     username: a.username,
-    authType: a.authType === 'oauth_microsoft' ? 'oauth_microsoft' : 'password',
+    authType: a.authType === 'oauth_microsoft' || a.authType === 'oauth_google' ? a.authType : 'password',
     oauthClientId: a.oauthClientId ?? null,
     oauthTenant: a.oauthTenant ?? null,
     oauthScope: a.oauthScope ?? null,

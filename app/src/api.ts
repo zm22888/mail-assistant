@@ -25,12 +25,13 @@ export interface Account extends SyncState {
   secure: boolean;
   username: string;
   unread: number;
-  /** 认证方式：password（默认）或 oauth_microsoft（Outlook 设备码登录） */
-  authType?: 'password' | 'oauth_microsoft';
+  /** 认证方式：password（默认）、oauth_microsoft（Outlook）或 oauth_google（Gmail） */
+  authType?: 'password' | 'oauth_microsoft' | 'oauth_google';
   oauthClientId?: string | null;
   oauthTenant?: string | null;
   oauthExpiresAt?: number | null;
   hasRefreshToken?: boolean;
+  hasOAuthClientSecret?: boolean;
   /** 发信（SMTP）配置，未填写则 smtpHost 为空、canSend 为 false */
   smtpHost?: string | null;
   smtpPort?: number | null;
@@ -315,6 +316,88 @@ export type MicrosoftDeviceFlowPoll =
   | { status: 'pending'; interval: number; slowDown?: boolean }
   | { status: 'authorized'; account: Account }
   | { status: 'failed'; error: string };
+
+export interface GoogleOAuthStart {
+  flowId: string;
+  state: string;
+  authUrl: string;
+  redirectUri: string;
+  expiresIn: number;
+}
+
+export type GoogleOAuthPoll =
+  | { status: 'pending' }
+  | { status: 'authorized'; account: Account }
+  | { status: 'failed'; error: string };
+
+export type BriefingMode = 'llm' | 'local';
+
+export interface BriefingSettings {
+  enabled: boolean;
+  mode: BriefingMode;
+  scheduleTime: string;
+  windowHours: number;
+  onlyUnread: boolean;
+  accountIds: string[] | null;
+  pushNotify: boolean;
+  apiBaseUrl: string;
+  model: string;
+  customPrompt: string;
+  hasApiKey: boolean;
+  apiKeyMask: string | null;
+}
+
+export interface BriefingSettingsPatch extends Partial<Omit<BriefingSettings, 'hasApiKey' | 'apiKeyMask'>> {
+  apiKey?: string;
+  clearApiKey?: boolean;
+}
+
+export interface BriefingHighlight {
+  title: string;
+  summary: string;
+  priority: 'high' | 'medium' | 'low';
+  action?: string | null;
+  messageIds: string[];
+}
+
+export interface BriefingCategory {
+  name: string;
+  count: number;
+  summary: string;
+  messageIds: string[];
+}
+
+export interface BriefingRefMessage {
+  id: string;
+  accountId: string;
+  accountName: string;
+  subject: string;
+  from: string;
+  date: number | null;
+  seen: boolean;
+  starred: boolean;
+}
+
+export interface BriefingItem {
+  id: string;
+  dateKey: string;
+  trigger: 'manual' | 'schedule';
+  mode: BriefingMode;
+  model: string | null;
+  windowHours: number;
+  sinceAt: number;
+  untilAt: number;
+  messageCount: number;
+  unreadCount: number;
+  headline: string;
+  highlights: BriefingHighlight[];
+  categories: BriefingCategory[];
+  references: BriefingRefMessage[];
+  warnings?: string[];
+  markdown: string;
+  pushed: boolean;
+  createdAt: number;
+}
 
 export class ApiError extends Error {
   constructor(message: string, readonly sendClientKey?: string, readonly status?: number) {
@@ -618,6 +701,65 @@ export class Api {
 
   pollMicrosoftOAuth(flowId: string): Promise<MicrosoftDeviceFlowPoll> {
     return this.req('GET', `/api/oauth/microsoft/poll/${encodeURIComponent(flowId)}`);
+  }
+
+  startGoogleOAuth(input: {
+    clientId?: string;
+    clientSecret?: string;
+    redirectUri?: string;
+    username?: string;
+    name?: string;
+    fromName?: string;
+    accountId?: string;
+    host?: string;
+    port?: number;
+    secure?: boolean;
+    smtpHost?: string;
+    smtpPort?: number;
+    smtpSecure?: boolean;
+    imapServername?: string;
+    smtpServername?: string;
+  }): Promise<GoogleOAuthStart> {
+    return this.req('POST', '/api/oauth/google/start', input);
+  }
+
+  exchangeGoogleOAuth(input: { flowId?: string; callbackUrl?: string; code?: string }): Promise<GoogleOAuthPoll> {
+    return this.req('POST', '/api/oauth/google/exchange', input);
+  }
+
+  pollGoogleOAuth(flowId: string): Promise<GoogleOAuthPoll> {
+    return this.req('GET', `/api/oauth/google/poll/${encodeURIComponent(flowId)}`);
+  }
+
+  briefingSettings(): Promise<BriefingSettings> {
+    return this.req('GET', '/api/settings/briefing');
+  }
+
+  saveBriefingSettings(patch: BriefingSettingsPatch): Promise<BriefingSettings> {
+    return this.req('PATCH', '/api/settings/briefing', patch);
+  }
+
+  generateBriefing(input: {
+    mode?: BriefingMode;
+    windowHours?: number;
+    onlyUnread?: boolean;
+    accountIds?: string[] | null;
+    pushNotify?: boolean;
+  } = {}): Promise<BriefingItem> {
+    return this.req('POST', '/api/briefings/generate', input);
+  }
+
+  async briefings(limit = 20): Promise<BriefingItem[]> {
+    const res = await this.req<{ items: BriefingItem[] }>('GET', `/api/briefings?limit=${limit}`);
+    return res.items;
+  }
+
+  briefing(id: string): Promise<BriefingItem> {
+    return this.req('GET', `/api/briefings/${encodeURIComponent(id)}`);
+  }
+
+  deleteBriefing(id: string): Promise<{ ok: boolean }> {
+    return this.req('DELETE', `/api/briefings/${encodeURIComponent(id)}`);
   }
 
   /**

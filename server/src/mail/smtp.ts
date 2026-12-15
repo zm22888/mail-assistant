@@ -10,7 +10,7 @@ import { createTransport } from 'nodemailer';
 import type { AccountRow } from '../db/schema';
 import { decryptSecret } from '../crypto';
 import { normalizeAuthSecret } from './hostfix';
-import { ensureMicrosoftAccessToken } from './oauth';
+import { ensureOAuthAccessToken, isOAuthAuthType } from './oauth';
 
 export interface SmtpConfig {
   host: string;
@@ -103,8 +103,8 @@ export function smtpConfigOf(acc: AccountRow): SmtpConfig | null {
 export async function resolveSmtpConfig(acc: AccountRow): Promise<SmtpConfig | null> {
   const base = smtpConfigOf(acc);
   if (!base) return null;
-  if (acc.authType === 'oauth_microsoft') {
-    const accessToken = await ensureMicrosoftAccessToken(acc);
+  if (isOAuthAuthType(acc.authType)) {
+    const accessToken = await ensureOAuthAccessToken(acc);
     return { ...base, password: '', accessToken };
   }
   return base;

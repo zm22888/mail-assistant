@@ -126,6 +126,27 @@ CREATE TABLE IF NOT EXISTS notify_log (
   created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS notify_log_created_idx ON notify_log(created_at);
+
+-- 每日晨报（AI 汇总历史）
+CREATE TABLE IF NOT EXISTS briefings (
+  id TEXT PRIMARY KEY,
+  date_key TEXT NOT NULL,
+  trigger TEXT NOT NULL DEFAULT 'manual',
+  mode TEXT NOT NULL DEFAULT 'llm',
+  model TEXT,
+  window_hours INTEGER NOT NULL DEFAULT 24,
+  since_at INTEGER NOT NULL,
+  until_at INTEGER NOT NULL,
+  message_count INTEGER NOT NULL DEFAULT 0,
+  unread_count INTEGER NOT NULL DEFAULT 0,
+  headline TEXT NOT NULL,
+  content_json TEXT NOT NULL,
+  content_markdown TEXT NOT NULL,
+  pushed INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS briefings_created_idx ON briefings(created_at);
+CREATE INDEX IF NOT EXISTS briefings_date_idx ON briefings(date_key);
 `);
 
 const sendColumns = new Set(sqlite.prepare<[], { name: string }>('PRAGMA table_info(sends)').all().map((row) => row.name));
@@ -200,6 +221,7 @@ for (const ddl of [
   // Stage 3（OAuth2）：支持 Outlook 等现代认证（XOAUTH2），老账号默认 password
   "ALTER TABLE accounts ADD COLUMN auth_type TEXT NOT NULL DEFAULT 'password'",
   'ALTER TABLE accounts ADD COLUMN oauth_client_id TEXT',
+  'ALTER TABLE accounts ADD COLUMN oauth_client_secret_enc TEXT',
   'ALTER TABLE accounts ADD COLUMN oauth_tenant TEXT',
   'ALTER TABLE accounts ADD COLUMN oauth_access_token_enc TEXT',
   'ALTER TABLE accounts ADD COLUMN oauth_refresh_token_enc TEXT',

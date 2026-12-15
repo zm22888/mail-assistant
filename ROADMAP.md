@@ -100,7 +100,13 @@
 - **一键归档与效率快捷键**：后端 `POST /api/messages/batch` 新增 `archive`（优先用账号指定的 `archiveFolderId`，其次 `\Archive` / `Archive` / `归档`，Gmail 兜底 `\All`；缺失目录不自动新建并给出提示；收件箱视图自动排除归档目录）。Web / Electron 桌面端支持 `j`/`k`/`e`/`#`/`s`/`u`/`Shift+U`/`r`/`a`/`f`/`c`/`/`/`g+i|u|s|t|d`/`?` 与写信 `Ctrl/Cmd+Enter`、`Ctrl/Cmd+S`，输入框打字时自动屏蔽单键。
 - **通知推送**：同步引擎在非首次同步捕获收件箱新未读邮件，经 `notify_log` 按 RFC `Message-ID` 去重、支持账号筛选、免打扰时段与超阈值合并。服务端支持 Bark（iOS 零成本锁屏推送）与通用 JSON Webhook（配置 AES-256-GCM 加密落盘）；Electron 桌面端接入 `/__shell/notify` 原生系统通知（点击直达原邮件）与 `/__shell/badge` 托盘未读提示，浏览器端支持 Web Notification API。
 - **Outlook OAuth2（设备码登录）**：支持 Microsoft Entra Device Code Flow（免回调域名、免 Client Secret），后端接入 `imapflow` / `nodemailer` XOAUTH2 与按账号单飞刷新锁，`invalid_grant` 自动暂停重试并提示重新授权；账号导入导出兼容 OAuth 配置。
-- **暂缓项**：晨报 AI 汇总、Gmail OAuth（维持应用专用密码）与原生 iOS APNs（暂用 Bark 替代）。
+- **暂缓项**：原生 iOS APNs（暂用 Bark 零成本替代）。
+
+### 已实现（阶段 6：晨报 AI 汇总 / Gmail OAuth2 / macOS 桌面适配）
+
+- **晨报 AI 汇总**：新增 `briefings` 表与 [service.ts](server/src/briefing/service.ts)，支持任意 OpenAI 兼容 `/chat/completions` 接口（内置 DeepSeek / OpenAI / Gemini 兼容 / Ollama 快捷预设，API Key 经 AES-256-GCM 加密存盘并脱敏返回）以及零成本「本地规则」离线汇总模式；支持每日定时自动生成与 Bark / Webhook / 桌面事件推送联动。客户端新增设置页「晨报 AI 汇总」卡片、侧边栏/窄屏顶部「每日晨报」入口（快捷键 `G` + `B`）及历史晨报弹层（点击相关邮件芯片直达原邮件，支持复制 Markdown）。
+- **Gmail OAuth2（Authorization Code + PKCE S256）**：后端新增 `oauth_google` 认证类型、`oauth_client_secret_enc` 密文列、公开回调端点 `GET /api/oauth/google/callback`、手动粘贴回调 URL/授权码端点 `POST /api/oauth/google/exchange` 与轮询端点，收发统一走 XOAUTH2 与单飞刷新锁，`invalid_grant` 自动暂停重试并引导重新授权；账号导出/导入完整保留 `oauthClientSecret` 与 `oauthRefreshToken`。
+- **macOS 桌面端适配**：[desktop/package.json](desktop/package.json) 补充 `dist:mac`（`.dmg`/`.zip`）与 `dist:win` 脚本；[desktop/main.js](desktop/main.js) 与 [app/src/webShell.ts](app/src/webShell.ts) 适配 `hiddenInset` 标题栏、红绿灯留白拖动条、标准 macOS 编辑菜单（确保 `Cmd+C/V/A/Q` 可用）及 Dock 未读角标。
 
 ## 第一轮怎么一起做
 

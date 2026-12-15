@@ -24,12 +24,21 @@ import {
 import { testPop3Connection } from '../pop3/client';
 import { resolveAccountServerConfig } from '../mail/account';
 import {
-  ensureMicrosoftAccessToken,
+  ensureOAuthAccessToken,
+  exchangeGoogleOAuthCode,
+  getGoogleFlowByState,
+  isOAuthAuthType,
+  markGoogleFlowCompleted,
   OAuthError,
   oauthTokenColumns,
+  pollGoogleOAuth,
   pollMicrosoftDeviceCode,
+  startGoogleOAuth,
   startMicrosoftDeviceCode,
+  type GoogleOAuthSession,
+  type GoogleOAuthStartInput,
   type MicrosoftDeviceFlowStartInput,
+  type OAuthTokenBundle,
 } from '../mail/oauth';
 import { normalizeProtocol } from '../mail/types';
 import type { MailProtocol, MailServerConfig } from '../mail/types';
@@ -57,6 +66,16 @@ import {
   sendTestNotification,
   type NotificationSettings,
 } from '../notify/dispatcher';
+import {
+  deleteBriefing,
+  generateBriefing,
+  getBriefing,
+  getBriefingSettings,
+  listBriefings,
+  saveBriefingSettings,
+  type BriefingSettingsPatch,
+  type GenerateBriefingInput,
+} from '../briefing/service';
 import fsPromises from 'node:fs/promises';
 
 export const api = new Hono();
@@ -175,12 +194,14 @@ function resolveSmtpInput(body: AccountInput, username: string, imapHost: string
 function serializeAccount(r: AccountRow) {
   const {
     passwordEnc: _pw,
+    oauthClientSecretEnc: _ocs,
     oauthAccessTokenEnc: _oat,
     oauthRefreshTokenEnc: _ort,
     syncFailureCount: _syncFailureCount,
     ...rest
   } = r;
   void _pw;
+  void _ocs;
   void _oat;
   void _ort;
   void _syncFailureCount;
@@ -193,6 +214,7 @@ function serializeAccount(r: AccountRow) {
   return {
     ...rest,
     hasRefreshToken: Boolean(r.oauthRefreshTokenEnc),
+    hasOAuthClientSecret: Boolean(r.oauthClientSecretEnc),
     unread: Number(unread?.n ?? 0),
     canSend: !!r.smtpHost,
     // 没配发信时给前端一个「按域名推断」的建议值，用户点开就能直接保存
@@ -416,7 +438,7 @@ api.post('/accounts/import', async (c) => {
 
   for (const a of parsed.accounts) {
     const key = transferKey(a);
-    const isOAuth = a.authType === 'oauth_microsoft';
+    const isOAuth = isOAuthAuthType(a.authType);
     if (!isOAuth && !a.password) {
       failed.push({ name: a.name, reason: '这份配置里没有授权码，请导入后到设置里补填' });
       continue;
@@ -431,6 +453,7 @@ api.post('/accounts/import', async (c) => {
       const credFields = isOAuth
         ? {
             passwordEnc: '',
+            oauthClientSecretEnc: a.oauthClientSecret ? encryptSecret(a.oauthClientSecret) : null,
             oauthAccessTokenEnc: null,
             oauthRefreshTokenEnc: a.oauthRefreshToken ? encryptSecret(a.oauthRefreshToken) : null,
             oauthExpiresAt: null,
@@ -575,8 +598,8 @@ api.post('/accounts/:id/smtp-test', async (c) => {
   let password = '';
   let accessToken: string | undefined;
   try {
-    if (row.authType === 'oauth_microsoft') {
-      accessToken = await ensureMicrosoftAccessToken(row);
+    if (isOAuthAuthType(row.authType)) {
+      accessToken = await ensureOAuthAccessToken(row);
     } else {
       password = normalizeAuthSecret(
         body.password ? String(body.password) : decryptSecret(row.passwordEnc),
@@ -1662,6 +1685,224 @@ api.get('/oauth/microsoft/poll/:flowId', async (c) => {
   }
 });
 
+// ---------- Gmail / Google OAuth2（Authorization Code + PKCE） ----------
+
+function escapeHtml(s: string): string {
+  return s
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function renderOAuthCallbackHtml(ok: boolean, title: string, detail: string): string {
+  const color = ok ? '#2E7D5B' : '#C0392B';
+  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(title)}</title><style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#F4F3EF;color:#191A1D;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC",sans-serif;padding:20px}.card{max-width:440px;width:100%;background:#fff;border:1px solid #E7E4DE;border-radius:14px;padding:24px;box-shadow:0 6px 20px rgba(0,0,0,.06)}h1{margin:0 0 10px;font-size:18px;color:${color}}p{margin:0;font-size:14px;line-height:1.6;color:#3F444C}</style></head><body><div class="card"><h1>${escapeHtml(title)}</h1><p>${escapeHtml(detail)}</p></div></body></html>`;
+}
+
+async function persistGoogleOAuthAccount(
+  session: GoogleOAuthSession,
+  tokens: OAuthTokenBundle,
+): Promise<{ status: number; account: ReturnType<typeof serializeAccount> }> {
+  const secretEnc = session.clientSecret ? encryptSecret(session.clientSecret) : null;
+
+  if (session.accountId) {
+    const existing = db.select().from(accounts).where(eq(accounts.id, session.accountId)).get();
+    if (!existing) throw new OAuthError('目标账号已被删除', 'other');
+    db.update(accounts)
+      .set({
+        authType: 'oauth_google',
+        oauthClientId: session.clientId,
+        oauthClientSecretEnc: secretEnc ?? existing.oauthClientSecretEnc,
+        ...oauthTokenColumns(tokens, existing.oauthRefreshTokenEnc),
+        lastError: null,
+        syncErrorKind: null,
+        syncFailureCount: 0,
+      })
+      .where(eq(accounts.id, existing.id))
+      .run();
+    syncManager.retryAfterConfigChange(existing.id);
+    const fresh = db.select().from(accounts).where(eq(accounts.id, existing.id)).get()!;
+    return { status: 200, account: serializeAccount(fresh) };
+  }
+
+  try {
+    await testConnection({
+      host: session.host,
+      port: session.port,
+      secure: session.secure,
+      acceptInvalidTls: session.acceptInvalidTls,
+      username: session.username,
+      password: '',
+      authType: 'oauth2',
+      accessToken: tokens.accessToken,
+      servername: session.imapServername,
+    });
+  } catch (err) {
+    throw new OAuthError(
+      `授权已通过，但 Gmail IMAP 连接测试失败（请核对邮箱地址是否与登录的 Google 账号一致，以及是否开启了 Gmail IMAP）：${describeConnectError(err, session.host)}`,
+      'other',
+    );
+  }
+
+  const id = crypto.randomUUID();
+  db.insert(accounts)
+    .values({
+      id,
+      name: session.name,
+      protocol: 'imap',
+      host: session.host,
+      port: session.port,
+      secure: session.secure,
+      acceptInvalidTls: session.acceptInvalidTls,
+      username: session.username,
+      passwordEnc: '',
+      authType: 'oauth_google',
+      oauthClientId: session.clientId,
+      oauthClientSecretEnc: secretEnc,
+      oauthTenant: null,
+      ...oauthTokenColumns(tokens),
+      smtpHost: session.smtpHost,
+      smtpPort: session.smtpPort,
+      smtpSecure: session.smtpSecure,
+      smtpUsername: null,
+      fromName: session.fromName,
+      fromAddr: session.username,
+      imapServername: session.imapServername,
+      smtpServername: session.smtpServername,
+      status: 'pending',
+      createdAt: Date.now(),
+    })
+    .run();
+
+  void syncManager.syncAccount(id).catch((err) => console.warn('[sync] Gmail OAuth 首次同步失败', err));
+  const created = db.select().from(accounts).where(eq(accounts.id, id)).get()!;
+  return { status: 201, account: serializeAccount(created) };
+}
+
+/** 公开回调处理器（由 index.ts 挂载在鉴权之前，依赖随机 state 绑定有效会话） */
+export async function handleGoogleOAuthCallback(c: import('hono').Context) {
+  const state = (c.req.query('state') || '').trim();
+  const code = (c.req.query('code') || '').trim();
+  const error = (c.req.query('error') || '').trim();
+
+  if (!state) {
+    return c.html(renderOAuthCallbackHtml(false, '授权回调缺少 state', '请返回邮件助理重新发起 Gmail OAuth2 授权。'), 400);
+  }
+  const session = getGoogleFlowByState(state);
+  if (!session) {
+    return c.html(renderOAuthCallbackHtml(false, '授权会话已过期', '本次授权链接已失效，请返回邮件助理重新生成链接。'), 400);
+  }
+  if (error) {
+    const msg = error === 'access_denied' ? '你已取消本次 Gmail 授权，或该账号不在测试用户列表中。' : `Google 返回错误：${error}`;
+    markGoogleFlowCompleted(session.flowId, { status: 'failed', error: msg });
+    return c.html(renderOAuthCallbackHtml(false, 'Gmail 授权未完成', msg), 400);
+  }
+  if (!code) {
+    const msg = '回调参数缺少授权码（code）。';
+    markGoogleFlowCompleted(session.flowId, { status: 'failed', error: msg });
+    return c.html(renderOAuthCallbackHtml(false, 'Gmail 授权失败', msg), 400);
+  }
+
+  try {
+    const { tokens } = await exchangeGoogleOAuthCode({ flowId: session.flowId, state, codeOrUrl: code });
+    const saved = await persistGoogleOAuthAccount(session, tokens);
+    markGoogleFlowCompleted(session.flowId, { status: 'authorized', account: saved.account });
+    return c.html(
+      renderOAuthCallbackHtml(true, 'Gmail 授权成功', `账号「${saved.account.name}」已通过 OAuth2 验证并开始同步，现在可以关闭此页面返回邮件助理。`),
+      200,
+    );
+  } catch (err) {
+    const msg = errMsg(err);
+    markGoogleFlowCompleted(session.flowId, { status: 'failed', error: msg });
+    return c.html(renderOAuthCallbackHtml(false, 'Gmail 授权失败', msg), 400);
+  }
+}
+
+api.post('/oauth/google/start', async (c) => {
+  const body = await c.req.json<Partial<GoogleOAuthStartInput>>().catch(() => null);
+  if (!body || typeof body !== 'object') return c.json({ error: '请求体需要是 JSON' }, 400);
+  let input: GoogleOAuthStartInput;
+  if (body.accountId) {
+    const existing = db.select().from(accounts).where(eq(accounts.id, body.accountId)).get();
+    if (!existing) return c.json({ error: '账号不存在' }, 404);
+    let existingSecret: string | null = null;
+    if (!body.clientSecret && existing.oauthClientSecretEnc) {
+      try {
+        existingSecret = decryptSecret(existing.oauthClientSecretEnc);
+      } catch {
+        existingSecret = null;
+      }
+    }
+    input = {
+      accountId: existing.id,
+      clientId: body.clientId || existing.oauthClientId || '',
+      clientSecret: body.clientSecret !== undefined ? body.clientSecret : existingSecret,
+      redirectUri: body.redirectUri,
+      username: body.username || existing.username,
+      name: body.name || existing.name,
+      fromName: body.fromName ?? existing.fromName ?? undefined,
+      imapServername: body.imapServername ?? existing.imapServername ?? undefined,
+      smtpServername: body.smtpServername ?? existing.smtpServername ?? undefined,
+      host: body.host || existing.host,
+      port: body.port || existing.port,
+      secure: body.secure !== undefined ? body.secure : existing.secure,
+      acceptInvalidTls: body.acceptInvalidTls !== undefined ? body.acceptInvalidTls : existing.acceptInvalidTls,
+      smtpHost: body.smtpHost || existing.smtpHost || undefined,
+      smtpPort: body.smtpPort || existing.smtpPort || undefined,
+      smtpSecure: body.smtpSecure !== undefined ? body.smtpSecure : existing.smtpSecure ?? undefined,
+    };
+  } else {
+    input = {
+      clientId: String(body.clientId || ''),
+      clientSecret: body.clientSecret,
+      redirectUri: body.redirectUri,
+      username: String(body.username || ''),
+      name: body.name,
+      fromName: body.fromName,
+      imapServername: body.imapServername,
+      smtpServername: body.smtpServername,
+      host: body.host,
+      port: body.port,
+      secure: body.secure,
+      acceptInvalidTls: body.acceptInvalidTls,
+      smtpHost: body.smtpHost,
+      smtpPort: body.smtpPort,
+      smtpSecure: body.smtpSecure,
+    };
+  }
+  try {
+    return c.json(startGoogleOAuth(input));
+  } catch (err) {
+    return c.json({ error: errMsg(err) }, 400);
+  }
+});
+
+api.post('/oauth/google/exchange', async (c) => {
+  const body = await c.req.json<{ flowId?: string; state?: string; code?: string; callbackUrl?: string }>().catch(() => null);
+  if (!body || typeof body !== 'object') return c.json({ error: '请求体需要是 JSON' }, 400);
+  const codeOrUrl = String(body.callbackUrl || body.code || '').trim();
+  if (!codeOrUrl) return c.json({ error: '请粘贴 Google 授权回调地址或授权码' }, 400);
+  try {
+    const { tokens, session } = await exchangeGoogleOAuthCode({
+      flowId: body.flowId,
+      state: body.state,
+      codeOrUrl,
+    });
+    const saved = await persistGoogleOAuthAccount(session, tokens);
+    markGoogleFlowCompleted(session.flowId, { status: 'authorized', account: saved.account });
+    return c.json({ status: 'authorized', account: saved.account }, saved.status as 200 | 201);
+  } catch (err) {
+    const status = err instanceof OAuthError && err.kind === 'network' ? 502 : 400;
+    return c.json({ status: 'failed', error: errMsg(err) }, status);
+  }
+});
+
+api.get('/oauth/google/poll/:flowId', (c) => {
+  return c.json(pollGoogleOAuth(c.req.param('flowId')));
+});
+
 // ---------- 通知推送设置与最新桌面事件 ----------
 
 api.get('/settings/notifications', (c) => c.json(getNotificationSettings()));
@@ -1704,6 +1945,54 @@ api.get('/notifications/latest', (c) => {
     unreadTotal: Number(unreadRow?.n ?? 0),
     event: cfg.enabled && cfg.desktopEnabled ? getLatestNotifyEvent() : null,
   });
+});
+
+// ---------- 晨报 AI 汇总 ----------
+
+api.get('/settings/briefing', (c) => c.json(getBriefingSettings()));
+
+api.patch('/settings/briefing', async (c) => {
+  const body = await c.req.json<BriefingSettingsPatch>().catch(() => null);
+  if (!body || typeof body !== 'object') return c.json({ error: '请求体需要是 JSON' }, 400);
+  try {
+    return c.json(saveBriefingSettings(body));
+  } catch (err) {
+    return c.json({ error: errMsg(err) }, 400);
+  }
+});
+
+api.post('/briefings/generate', async (c) => {
+  const body = (await c.req.json<GenerateBriefingInput>().catch(() => ({}))) as GenerateBriefingInput;
+  try {
+    const item = await generateBriefing({
+      trigger: 'manual',
+      mode: body.mode,
+      windowHours: body.windowHours,
+      onlyUnread: body.onlyUnread,
+      accountIds: body.accountIds,
+      pushNotify: body.pushNotify,
+    });
+    return c.json(item, 201);
+  } catch (err) {
+    return c.json({ error: errMsg(err) }, 400);
+  }
+});
+
+api.get('/briefings', (c) => {
+  const limit = Number(c.req.query('limit') ?? 20);
+  return c.json({ items: listBriefings(limit) });
+});
+
+api.get('/briefings/:id', (c) => {
+  const item = getBriefing(c.req.param('id'));
+  if (!item) return c.json({ error: '晨报不存在' }, 404);
+  return c.json(item);
+});
+
+api.delete('/briefings/:id', (c) => {
+  const ok = deleteBriefing(c.req.param('id'));
+  if (!ok) return c.json({ error: '晨报不存在' }, 404);
+  return c.json({ ok: true });
 });
 
 // ---------- 统计 ----------

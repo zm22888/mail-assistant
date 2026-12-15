@@ -11,9 +11,10 @@ export const accounts = sqliteTable('accounts', {
   acceptInvalidTls: integer('accept_invalid_tls', { mode: 'boolean' }).notNull().default(false),
   username: text('username').notNull(),
   passwordEnc: text('password_enc').notNull(),
-  /** 认证方式：password（授权码/密码）| oauth_microsoft（Microsoft Entra XOAUTH2） */
+  /** 认证方式：password（授权码/密码）| oauth_microsoft（Microsoft Entra XOAUTH2）| oauth_google（Google Gmail XOAUTH2） */
   authType: text('auth_type').notNull().default('password'),
   oauthClientId: text('oauth_client_id'),
+  oauthClientSecretEnc: text('oauth_client_secret_enc'),
   oauthTenant: text('oauth_tenant'),
   oauthAccessTokenEnc: text('oauth_access_token_enc'),
   oauthRefreshTokenEnc: text('oauth_refresh_token_enc'),
@@ -196,3 +197,31 @@ export const notifyLog = sqliteTable(
 
 export type AppSettingRow = typeof appSettings.$inferSelect;
 export type NotifyLogRow = typeof notifyLog.$inferSelect;
+
+/** 每日晨报（AI 汇总 / 本地规则汇总历史记录） */
+export const briefings = sqliteTable(
+  'briefings',
+  {
+    id: text('id').primaryKey(),
+    /** 本地日期键，形如 2026-12-15（用于每日定时去重） */
+    dateKey: text('date_key').notNull(),
+    /** manual | schedule */
+    trigger: text('trigger', { enum: ['manual', 'schedule'] }).notNull().default('manual'),
+    /** llm | local */
+    mode: text('mode', { enum: ['llm', 'local'] }).notNull().default('llm'),
+    model: text('model'),
+    windowHours: integer('window_hours').notNull().default(24),
+    sinceAt: integer('since_at').notNull(),
+    untilAt: integer('until_at').notNull(),
+    messageCount: integer('message_count').notNull().default(0),
+    unreadCount: integer('unread_count').notNull().default(0),
+    headline: text('headline').notNull(),
+    contentJson: text('content_json').notNull(),
+    contentMarkdown: text('content_markdown').notNull(),
+    pushed: integer('pushed', { mode: 'boolean' }).notNull().default(false),
+    createdAt: integer('created_at').notNull(),
+  },
+  (t) => [index('briefings_created_idx').on(t.createdAt), index('briefings_date_idx').on(t.dateKey)],
+);
+
+export type BriefingRow = typeof briefings.$inferSelect;

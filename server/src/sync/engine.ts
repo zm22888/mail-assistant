@@ -12,6 +12,7 @@ import type { Pop3Client, Pop3MessageRef } from '../pop3/client';
 import { parseMail } from '../mail/parse';
 import { storeParsedMessage } from '../mail/body';
 import { accountServerConfig, resolveAccountServerConfig } from '../mail/account';
+import { isOAuthAuthType } from '../mail/oauth';
 import { OAuthError } from '../mail/oauth';
 import { normalizeProtocol } from '../mail/types';
 import type { MailServerConfig } from '../mail/types';
@@ -170,7 +171,7 @@ export class SyncManager {
   private async run(acc: AccountRow): Promise<{ ok: boolean; error?: string }> {
     let outcome: SyncOutcome;
     try {
-      const cfg = acc.authType === 'oauth_microsoft' ? await resolveAccountServerConfig(acc) : accountServerConfig(acc);
+      const cfg = isOAuthAuthType(acc.authType) ? await resolveAccountServerConfig(acc) : accountServerConfig(acc);
       if (normalizeProtocol(acc.protocol) === 'pop3') {
         await this.syncPop3Account(acc, cfg);
         outcome = { status: 'ok' };

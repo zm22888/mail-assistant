@@ -35,6 +35,7 @@ import { useViewport } from '../layout';
 import { mergeSyncStatus, useSyncMonitor } from '../lib/useSyncMonitor';
 import { useShortcuts } from '../lib/useShortcuts';
 import ShortcutHelp from '../components/ShortcutHelp';
+import BriefingPanel from '../components/BriefingPanel';
 import { registerShellOpenMessage, showDesktopNotification, updateDesktopBadge } from '../webShell';
 
 const PAGE_SIZE = 50;
@@ -167,6 +168,7 @@ export default function Home({
   const [composeKey, setComposeKey] = useState(0);
   const [draftCount, setDraftCount] = useState(0);
   const [shortcutHelpOpen, setShortcutHelpOpen] = useState(false);
+  const [briefingOpen, setBriefingOpen] = useState(false);
   const searchInputRef = useRef<ComponentRef<typeof TextInput>>(null);
   const activeDetailRef = useRef<MessageDetail | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -776,7 +778,7 @@ export default function Home({
     if (target && !target.draft) onSelect(target.id);
   }
 
-  const shortcutModalBlocking = Boolean(compose || folderDlg || moveOpen || browseOpen || sendHistoryOpen);
+  const shortcutModalBlocking = Boolean(compose || folderDlg || moveOpen || browseOpen || sendHistoryOpen || briefingOpen);
   useShortcuts(
     {
       inInput: {
@@ -793,6 +795,7 @@ export default function Home({
             s: () => { setFilter('starred'); setQuery(''); },
             t: () => { setFilter('sent'); setQuery(''); },
             d: () => { setFilter('drafts'); setQuery(''); },
+            b: () => setBriefingOpen(true),
           },
       keys: {
         '?': () => setShortcutHelpOpen((v) => !v),
@@ -927,6 +930,7 @@ export default function Home({
           />
           {!isDesktop ? (
             <>
+              <IconButton icon="sparkle" label="每日晨报" onPress={() => setBriefingOpen(true)} size={32} />
               <IconButton
                 icon={dark ? 'sun' : 'moon'}
                 label={dark ? '切换到浅色模式' : '切换到深色模式'}
@@ -1250,6 +1254,17 @@ export default function Home({
         />
       ) : null}
       {shortcutHelpOpen ? <ShortcutHelp onClose={() => setShortcutHelpOpen(false)} /> : null}
+      {briefingOpen ? (
+        <BriefingPanel
+          api={api}
+          onClose={() => setBriefingOpen(false)}
+          onOpenMessage={(id) => {
+            setCompose(null);
+            onSelect(id);
+          }}
+          onOpenSettings={onOpenSettings}
+        />
+      ) : null}
     </View>
   );
 
@@ -1270,6 +1285,7 @@ export default function Home({
           unreadTotal={unreadTotal}
           draftCount={draftCount}
           onCompose={() => openCompose()}
+          onOpenBriefing={() => setBriefingOpen(true)}
           onCreateFolder={openCreateFolder}
           onRenameFolder={(f) => {
             setDlgError(null);

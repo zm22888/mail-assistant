@@ -6,8 +6,9 @@ import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import { eq, sql } from 'drizzle-orm';
 import { config } from './config';
-import { api } from './api/routes';
+import { api, handleGoogleOAuthCallback } from './api/routes';
 import { syncManager } from './sync/engine';
+import { briefingScheduler } from './briefing/service';
 import { closeDb, db } from './db';
 import { accounts } from './db/schema';
 import { guessSmtp } from './mail/smtp';
@@ -73,8 +74,9 @@ const app = new Hono();
 // Expo Web 开发时浏览器跨端口访问 API 需要 CORS；生产同源部署无影响
 app.use('*', cors());
 
-// 公开端点（无需鉴权）
+// 公开端点（无需鉴权；Google OAuth 回调依赖随机 state 绑定有效会话）
 app.get('/api/health', (c) => c.json({ ok: true, service: 'mail-assistant', time: Date.now() }));
+app.get('/api/oauth/google/callback', handleGoogleOAuthCallback);
 
 app.route('/api', api);
 
@@ -103,10 +105,12 @@ const server = serve({ fetch: app.fetch, port: config.port, hostname: config.hos
 });
 
 syncManager.start();
+briefingScheduler.start();
 
 function shutdown(): void {
   console.log('[server] 正在关闭...');
   clearInterval(sendMaintenance);
+  briefingScheduler.stop();
   syncManager.stopAll();
   server.close();
   closeDb();

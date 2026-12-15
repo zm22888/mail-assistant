@@ -225,6 +225,7 @@ export default function Sidebar({
   unreadTotal,
   draftCount = 0,
   onCompose,
+  onOpenBriefing,
   onOpenSettings,
   onOpenShortcuts,
   onCreateFolder,
@@ -246,6 +247,7 @@ export default function Sidebar({
   unreadTotal: number;
   draftCount?: number;
   onCompose: () => void;
+  onOpenBriefing?: () => void;
   onOpenSettings: () => void;
   onOpenShortcuts?: () => void;
   connected: boolean;
@@ -317,6 +319,14 @@ export default function Sidebar({
           active={filter === 'drafts'}
           onPress={() => onFilter('drafts')}
         />
+        {onOpenBriefing ? (
+          <NavRow
+            icon="sparkle"
+            label="每日晨报"
+            active={false}
+            onPress={onOpenBriefing}
+          />
+        ) : null}
 
         <Text style={[styles.sectionLabel, { marginTop: 18 }]}>账号</Text>
         {accounts.length === 0 ? (

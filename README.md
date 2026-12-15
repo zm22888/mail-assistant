@@ -1,7 +1,7 @@
 # 个人工作助理 · 邮件聚合（Mail Assistant）
 
 跨平台个人邮件聚合服务：**iOS App + Web + 桌面端** 三端一套 UI 代码，后端部署在 NAS 的 Docker 上。
-当前进度：M1–M5 与优化路线图阶段 1–5 均已实现并验证；**支持 IMAP / POP3 收信、SMTP 幂等发信与草稿附件、FTS5 全文搜索、游标分页、一键归档与键盘快捷键、新邮件通知推送（Bark / Webhook / 桌面原生）、Outlook OAuth2 设备码登录**，Docker 镜像已包含 Web UI，可在 NAS 上一键部署；桌面端提供 Electron 安装包。
+当前进度：M1–M5 与优化路线图阶段 1–5 均已实现并验证；**支持 IMAP / POP3 收信、SMTP 幂等发信与草稿附件、FTS5 全文搜索、游标分页、一键归档与键盘快捷键、新邮件通知推送（Bark / Webhook / 桌面原生）、晨报 AI 汇总（OpenAI 兼容接口 + 本地规则离线模式 + 定时推送）、Outlook & Gmail 双 OAuth2 登录**，Docker 镜像已包含 Web UI，可在 NAS 上一键部署；桌面端提供 Windows / macOS Electron 打包配置。
 
 > **运行环境：Node.js 24 LTS**（见 `.nvmrc`）。`better-sqlite3` 是原生模块，机器上存在多个 Node 版本时，
 > 依赖必须与运行时的 Node 主版本一致，否则启动会报 `NODE_MODULE_VERSION` 不匹配。换 Node 版本后执行
@@ -35,11 +35,12 @@ Web / 桌面壳 ──────┘                          ├─ 同步引�
 │     ├─ db/             SQLite 连接 + Drizzle schema + FTS5 索引（fts.ts）+ 统一清理（purge.ts）
 │     ├─ imap/           imapflow 封装（连接测试/信头增量/原文拉取/flag 回传）
 │     ├─ pop3/           自实现 POP3 客户端（UIDL/TOP/RETR，无第三方依赖）
-│     ├─ mail/           协议无关层：连接配置、MIME 解析、正文加载、SMTP 发信、签名、导入导出、OAuth2
+│     ├─ mail/           协议无关层：连接配置、MIME 解析、正文加载、SMTP 发信、签名、导入导出、Outlook/Gmail OAuth2
 │     ├─ notify/         通知引擎：去重（notify_log）、免打扰、超阈值合并、Bark / Webhook / 桌面事件
+│     ├─ briefing/       晨报引擎：OpenAI 兼容接口 / 本地规则模式、每日定时调度、推送联动、历史落库
 │     ├─ sync/           同步引擎（IMAP 文件夹增量 + POP3 UIDL 去重 + 状态对齐 + 正文预取 + 新信提醒）
 │     └─ api/routes.ts   REST API
-├─ server/scripts/   冒烟测试 / 12 套回归检查（清理、同步对齐、FTS、POP3、SMTP、文件夹/批量、归档、通知、OAuth、导出导入、签名、分页）/ 真实邮箱验证
+├─ server/scripts/   冒烟测试 / 13 套回归检查（清理、同步对齐、FTS、POP3、SMTP、文件夹/批量、归档、通知、晨报、OAuth、导出导入、签名、分页）/ 真实邮箱验证
 ├─ app/        Expo 客户端（iOS + Web 共用 UI）
 ├─ desktop/    Electron 桌面壳（M5，加载 Web 产物 + 托盘常驻）
 ├─ Dockerfile / docker-compose.yml   NAS 部署
@@ -56,7 +57,7 @@ node -v
 npm --prefix server install
 npm --prefix server run dev          # http://localhost:3000
 npm --prefix server run smoke        # 自包含冒烟测试：临时数据目录，不碰真实库（12 项）
-npm --prefix server run regression   # 12 套回归检查（清理/同步/FTS/POP3/SMTP/批量/归档/通知/OAuth/迁移/签名/分页，193 项）
+npm --prefix server run regression   # 13 套回归检查（清理/同步/FTS/POP3/SMTP/批量/归档/通知/晨报/OAuth/迁移/签名/分页，205 项）
 npm --prefix server run reindex      # 索引与邮件表不一致时重建全文索引
 node server/scripts/validate-real.mjs  # 真实邮箱全链路验证（需先添加账号）
 
@@ -97,7 +98,7 @@ cd app && npx expo start
 | `POP_FETCH_BATCH` | `500` | POP3 单轮同步最多拉取的邮件数（POP3 无批量取信头命令，大邮箱需分轮补齐） |
 | `BODY_PREFETCH_PER_SYNC` | `20` | 每轮同步顺带预取正文的邮件数（供全文搜索覆盖），设 `0` 关闭 |
 
-## API 一览（除 `/api/health` 外均需 Bearer Token）
+## API 一览（除 `/api/health` 与 `/api/oauth/google/callback` 外均需 Bearer Token）
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
@@ -127,8 +128,11 @@ cd app && npx expo start
 | GET | `/api/messages/:id/attachments/:attId` | 附件下载 |
 | GET | `/api/search?q=&accountId=&folderId=&unreadOnly=&starred=&cursor=&pageSize=` | 全文搜索（主题/发件人/收件人/摘要/正文，bm25 排序） |
 | POST / GET | `/api/oauth/microsoft/start` & `/api/oauth/microsoft/poll/:flowId` | Outlook / Microsoft Entra OAuth2 设备码授权启动与轮询 |
+| POST / GET | `/api/oauth/google/start`, `/exchange`, `/poll/:flowId`, `/callback` | Gmail / Google OAuth2（PKCE）授权启动、自动回调/手动提交与轮询 |
 | GET / PATCH / POST | `/api/settings/notifications` & `/api/settings/notifications/test` | 通知推送配置（Bark / Webhook / 桌面通知 / 免打扰 / 账号筛选）与测试 |
 | GET | `/api/notifications/latest` | 桌面端/浏览器端轮询最新通知事件与全局未读数 |
+| GET / PATCH | `/api/settings/briefing` | 晨报 AI 汇总配置（API Key 加密存储，响应脱敏） |
+| POST / GET / DELETE | `/api/briefings/generate` & `/api/briefings` / `/:id` | 手动生成晨报、查看历史晨报列表与详情、删除 |
 | GET | `/api/stats` | 统计（账号数/邮件数/未读数/已加载正文数/草稿数） |
 
 ## NAS 部署（Docker）
@@ -215,13 +219,14 @@ npm run dist  # 打包：desktop/dist/MailAssistant Setup <version>.exe
 - 列表摘要会清掉跟踪链接、裸域名与 MIME 残留，避免出现一大串 percent-encoded 地址
 - html/body 级的观感（细滚动条、字体平滑、选中色）在 `app/src/webShell.ts` 里补，原生端自动跳过
 
-## 邮箱接入（IMAP / POP3 授权码 + Outlook OAuth2）
+## 邮箱接入（IMAP / POP3 授权码 + Outlook / Gmail OAuth2）
 
 | 服务商 | 用法 |
 |---|---|
 | QQ / 163 / 126 | 设置里开启 IMAP/SMTP 服务，使用**授权码**登录 |
 | 企业邮箱 | 同上（注意管理员是否开启 IMAP） |
-| iCloud / Gmail | 开启两步验证后生成**应用专用密码**登录（Gmail OAuth 待后续按需扩展） |
+| iCloud | 开启两步验证后生成**应用专用密码**登录 |
+| Gmail / Google Workspace | 内置 **OAuth2（PKCE）授权登录**（支持自动回调或手动粘贴回调地址，后端自动单飞刷新令牌），亦支持应用专用密码 |
 | Outlook / Microsoft 365 | 内置 **OAuth2 设备码登录**（免回调域名、免 Client Secret，后端自动单飞刷新令牌） |
 
 客户端可以在「设置 → 邮箱账号」里添加（先测连接、成功才入库），也可以直接调 API：
@@ -307,8 +312,9 @@ POP3 账号走另一条路径：`UIDL` 列表与本地 `remote_id` 比对，只�
 | M4 | POP3 支持 + SQLite FTS5 全文搜索 | ✅ 完成（FTS 33 项 + POP3 16 项回归通过；真实 QQ 邮箱 POP3 48 封首次同步成功、重复同步 0 重复、附件下载实测通过） |
 | M5 | 桌面壳 + Docker 最终交付（含 Web 构建进镜像） | ✅ 完成（Docker：Web 进镜像 + 健康检查 + 日志轮转；桌面端采用 **Electron**，支持托盘常驻、原生通知与主题同步标题栏） |
 | 优化阶段 1–4 | 发信幂等与待确认状态、列表/搜索/草稿游标分页、同步状态细分与退避重试、NAS 免编译发布包与备份恢复演练 | ✅ 完成（详述见 [ROADMAP.md](./ROADMAP.md)） |
-| 优化阶段 5 | 一键归档与键盘快捷键、新邮件通知推送（Bark / Webhook / 桌面原生）、Outlook OAuth2 设备码登录 | ✅ 完成（12 套回归测试 193 项 + 冒烟 12 项全通过） |
-| 后续规划 | 晨报 AI 汇总、Gmail OAuth2、原生 iOS APNs（当前用 Bark 零成本替代） | ⬜ 按需推进 |
+| 优化阶段 5 | 一键归档与键盘快捷键、新邮件通知推送（Bark / Webhook / 桌面原生）、Outlook OAuth2 设备码登录 | ✅ 完成 |
+| 优化阶段 6 | 晨报 AI 汇总（OpenAI 兼容接口 + 本地规则模式 + 定时推送）、Gmail OAuth2（PKCE 自动回调/手动粘贴）、macOS 桌面端打包与标题栏/Dock 角标适配 | ✅ 完成（13 套回归测试 205 项 + 冒烟 12 项全通过） |
+| 后续规划 | 原生 iOS APNs（当前用 Bark 零成本替代） | ⬜ 按需推进 |
 
 ## 已知限制
 
@@ -324,7 +330,7 @@ POP3 账号走另一条路径：`UIDL` 列表与本地 `remote_id` 比对，只�
   UIDL 去重（重复同步仍是 48 封、0 条重复）、正文懒加载、附件落盘与下载均正常
 - **部分邮件会把附件声明成错误类型**：如 QQ 电子票据把 `.xls` / `.zip` 声明为 `text/html`。
   下载接口会按扩展名纠正 Content-Type 并加 `X-Content-Type-Options: nosniff`，不会在浏览器里被当页面渲染
-- **Gmail 暂未接入 OAuth2**：当前需在 Google 账号开启两步验证后生成应用专用密码登录；Outlook / Microsoft 365 已支持 OAuth2 设备码登录
+- **Gmail OAuth2 测试态令牌周期**：Google Cloud OAuth 应用若处于「测试」状态，刷新令牌 7 天后会失效并触发重新授权提示；在 Google 控制台发布应用（个人自用）或改用应用专用密码可长期保持有效
 - **搜索排序随首次查询锁定**：需要看到刚同步或刚补齐正文的邮件时，刷新结果。搜索游标约 15 分钟未继续使用会过期，服务重启后需重新查询。
 - **单 Token 鉴权**：Token 等同于全部邮箱的读写权限，不要在公网明文暴露；建议只通过 Tailscale 或
   反向代理 + HTTPS 访问，并定期轮换 `data/token.txt`

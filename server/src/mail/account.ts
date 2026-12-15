@@ -2,7 +2,7 @@
 import { decryptSecret } from '../crypto';
 import type { AccountRow } from '../db/schema';
 import { normalizeAuthSecret } from './hostfix';
-import { ensureMicrosoftAccessToken } from './oauth';
+import { ensureOAuthAccessToken, isOAuthAuthType } from './oauth';
 import type { MailServerConfig } from './types';
 
 export function accountServerConfig(acc: AccountRow): MailServerConfig {
@@ -20,8 +20,8 @@ export function accountServerConfig(acc: AccountRow): MailServerConfig {
 
 /** 异步解析连接参数：OAuth 账号在建连前自动检查并单飞刷新 access_token */
 export async function resolveAccountServerConfig(acc: AccountRow): Promise<MailServerConfig> {
-  if (acc.authType === 'oauth_microsoft') {
-    const accessToken = await ensureMicrosoftAccessToken(acc);
+  if (isOAuthAuthType(acc.authType)) {
+    const accessToken = await ensureOAuthAccessToken(acc);
     return {
       host: acc.host,
       port: acc.port,
