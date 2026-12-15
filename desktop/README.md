@@ -1,6 +1,6 @@
 # 桌面端（Electron）
 
-复用 Web 构建产物（Expo web export），打包为 Windows 安装包；macOS / Linux 需在对应系统上构建。
+复用 Web 构建产物（Expo web export），可打包为 Windows（NSIS）或 macOS（DMG / ZIP）安装包；macOS / Windows / Linux 需在对应系统上构建。
 
 > 注：原计划用 Tauri v2（M5），但本机没有 Rust + MSVC + Windows SDK（约 6–8 GB、需管理员权限），
 > 而这个壳只需要「窗口 + 托盘 + 外链」这几件事，因此改用 Electron —— 零编译链、纯 JS、
@@ -32,7 +32,10 @@ npm start           # = sync:web + electron .
 
 ```bash
 cd desktop
-npm run dist        # = sync:web + electron-builder --win
+npm run dist        # = sync:web + 按当前系统打包
+npm run dist:win    # Windows 安装包（NSIS .exe）
+npm run dist:mac    # macOS 安装包（.dmg + .zip，未签名）
+npm run dist:dir    # 仅生成解包目录，便于本地快速验证
 # 产物：desktop/dist/
 ```
 

@@ -26,6 +26,16 @@ function isElectron(): boolean {
   }
 }
 
+function isMacOS(): boolean {
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const nav = (globalThis as any).navigator;
+    return /Mac|Darwin/i.test(nav?.platform || nav?.userAgent || '');
+  } catch {
+    return false;
+  }
+}
+
 function doc(): Document | undefined {
   if (Platform.OS !== 'web') return undefined;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -78,12 +88,17 @@ export function installWebShell() {
       -webkit-app-region: drag;
       z-index: 2147483646;
     }
+    html.is-electron.is-mac #mail-titlebar-drag {
+      left: 84px;
+      right: 0;
+    }
   `;
   d.head.appendChild(style);
 
   // Electron 里才装这个拖动条（手机上访问同一个后端时不受影响）
   if (isElectron()) {
     d.documentElement.classList.add('is-electron');
+    if (isMacOS()) d.documentElement.classList.add('is-mac');
     if (!d.getElementById('mail-titlebar-drag')) {
       const bar = d.createElement('div');
       bar.id = 'mail-titlebar-drag';

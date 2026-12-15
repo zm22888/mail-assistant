@@ -46,10 +46,12 @@ function applyNativeTheme(mode, pinned = true) {
   }
 }
 
+const IS_MAC = process.platform === 'darwin';
+
 /** 标题栏（overlay）配色：随主题切换，不重建窗口 */
 function applyTitleBar(mode, pinned = true) {
   applyNativeTheme(mode, pinned);
-  if (!win || win.isDestroyed()) return;
+  if (!win || win.isDestroyed() || IS_MAC) return;
   try {
     win.setTitleBarOverlay({ color: BG[mode], symbolColor: TB_SYMBOL[mode], height: TB_HEIGHT });
   } catch {
@@ -192,11 +194,12 @@ function startStaticServer() {
           });
           return;
         }
-        // 托盘未读数提示更新
+        // 托盘未读数提示更新（macOS 同步 Dock 角标）
         if (reqUrl.pathname === '/__shell/badge') {
           const unread = Math.max(0, Math.trunc(Number(reqUrl.searchParams.get('unread')) || 0));
           try {
             if (tray) tray.setToolTip(unread > 0 ? `邮件助理（${unread} 封未读）` : '邮件助理');
+            if (IS_MAC && app.dock) app.dock.setBadge(unread > 0 ? (unread > 99 ? '99+' : String(unread)) : '');
           } catch {
             /* 托盘未创建时忽略 */
           }
@@ -266,9 +269,11 @@ function createWindow() {
     title: '邮件助理',
     backgroundColor: BG[savedTheme],
     autoHideMenuBar: true,
-    // 隐藏 DWM 画的标题栏，改由应用自己控制配色（渲染层顶部留出 TB_HEIGHT 的拖动条）
-    titleBarStyle: 'hidden',
-    titleBarOverlay: { color: BG[savedTheme], symbolColor: TB_SYMBOL[savedTheme], height: TB_HEIGHT },
+    // Windows/Linux 用 hidden + titleBarOverlay 自定义配色；macOS 用 hiddenInset 让红绿灯居中于 40px 顶部拖动条内
+    titleBarStyle: IS_MAC ? 'hiddenInset' : 'hidden',
+    ...(IS_MAC
+      ? { trafficLightPosition: { x: 14, y: 12 } }
+      : { titleBarOverlay: { color: BG[savedTheme], symbolColor: TB_SYMBOL[savedTheme], height: TB_HEIGHT } }),
     icon: fs.existsSync(APP_ICON) ? APP_ICON : path.join(WEB_DIR, 'favicon.ico'),
     show: false,
     webPreferences: {
@@ -372,6 +377,66 @@ function createWindow() {
   }
 }
 
+function createMacMenu() {
+  if (!IS_MAC) return;
+  const template = [
+    {
+      label: app.name,
+      submenu: [
+        { role: 'about', label: '关于邮件助理' },
+        { type: 'separator' },
+        { role: 'hide', label: '隐藏邮件助理' },
+        { role: 'hideOthers', label: '隐藏其他' },
+        { role: 'unhide', label: '全部显示' },
+        { type: 'separator' },
+        {
+          label: '退出邮件助理',
+          accelerator: 'Command+Q',
+          click: () => {
+            quitting = true;
+            app.quit();
+          },
+        },
+      ],
+    },
+    {
+      label: '编辑',
+      submenu: [
+        { role: 'undo', label: '撤销' },
+        { role: 'redo', label: '重做' },
+        { type: 'separator' },
+        { role: 'cut', label: '剪切' },
+        { role: 'copy', label: '复制' },
+        { role: 'paste', label: '粘贴' },
+        { role: 'pasteAndMatchStyle', label: '粘贴并匹配样式' },
+        { role: 'selectAll', label: '全选' },
+      ],
+    },
+    {
+      label: '视图',
+      submenu: [
+        {
+          label: '重新加载界面',
+          accelerator: 'Command+R',
+          click: () => {
+            if (win && !win.isDestroyed()) win.webContents.reloadIgnoringCache();
+          },
+        },
+        { role: 'togglefullscreen', label: '切换全屏' },
+      ],
+    },
+    {
+      label: '窗口',
+      submenu: [
+        { role: 'minimize', label: '最小化' },
+        { role: 'zoom', label: '缩放' },
+        { role: 'close', label: '关闭窗口' },
+      ],
+    },
+  ];
+  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+}
+
 function createTray() {
   try {
     tray = new Tray(trayIcon());
@@ -415,6 +480,7 @@ if (!app.requestSingleInstanceLock()) {
       app.quit();
       return;
     }
+    createMacMenu();
     createWindow();
     createTray();
     app.on('activate', () => {

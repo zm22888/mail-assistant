@@ -7,7 +7,11 @@
   "scripts": {
     "sync:web": "node scripts/sync-web.mjs",
     "start": "npm run sync:web && electron .",
-    "dist": "npm run sync:web && electron-builder --win"
+    "dist": "npm run sync:web && electron-builder",
+    "dist:win": "npm run sync:web && electron-builder --win",
+    "dist:mac": "npm run sync:web && electron-builder --mac",
+    "dist:linux": "npm run sync:web && electron-builder --linux",
+    "dist:dir": "npm run sync:web && electron-builder --dir"
   },
   "build": {
     "appId": "com.grgzt.mailassistant",
@@ -20,6 +24,18 @@
       "assets/**/*",
       "web/**/*"
     ],
+    "mac": {
+      "target": [
+        "dmg",
+        "zip"
+      ],
+      "category": "public.app-category.productivity",
+      "icon": "assets/icon.png",
+      "identity": null
+    },
+    "dmg": {
+      "title": "邮件助理"
+    },
     "win": {
       "target": [
         "nsis"
