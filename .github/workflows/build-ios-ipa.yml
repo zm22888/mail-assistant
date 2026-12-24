@@ -1,0 +1,181 @@
+name: Build iOS Unsigned IPA (SideStore)
+
+on:
+  workflow_dispatch:
+    inputs:
+      configuration:
+        description: 构建配置（SideStore 日常使用选 Release）
+        type: choice
+        default: Release
+        options:
+          - Release
+          - Debug
+  push:
+    tags:
+      - 'ios-v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-ios-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-ipa:
+    runs-on: macos-26
+    timeout-minutes: 45
+    env:
+      CI: '1'
+      LANG: en_US.UTF-8
+      LC_ALL: en_US.UTF-8
+
+    steps:
+      - name: 检出源码
+        uses: actions/checkout@v4
+
+      - name: 安装 Node.js（对齐 .nvmrc）
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - name: 选择兼容的 Xcode（Expo SDK 58 需要 >= 26.4）
+        run: |
+          python3 - <<'PY'
+          import glob, os, plistlib, re, subprocess, sys
+
+          candidates = []
+          for app in sorted(glob.glob('/Applications/Xcode*.app')):
+              plist_path = os.path.join(app, 'Contents', 'Info.plist')
+              if not os.path.isfile(plist_path):
+                  continue
+              try:
+                  with open(plist_path, 'rb') as f:
+                      info = plistlib.load(f)
+                  ver = str(info.get('CFBundleShortVersionString', '')).strip()
+              except Exception:
+                  continue
+              m = re.match(r'^(\d+)\.(\d+)(?:\.(\d+))?', ver)
+              if not m:
+                  continue
+              vt = tuple(int(x or 0) for x in m.groups())
+              candidates.append((vt, ver, app))
+
+          print('已安装的 Xcode:')
+          for _, ver, app in candidates:
+              print(f'  - {ver}  ({app})')
+
+          eligible = [c for c in candidates if c[0] >= (26, 4, 0)]
+          if not eligible:
+              print('::error::未找到 Xcode 26.4 或更高版本，Expo SDK 58 无法编译。请更新 runs-on runner 镜像。')
+              sys.exit(1)
+
+          eligible.sort(key=lambda x: x[0])
+          _, chosen_ver, chosen_app = eligible[-1]
+          print(f'选用 Xcode {chosen_ver}: {chosen_app}')
+          subprocess.check_call(['sudo', 'xcode-select', '-s', os.path.join(chosen_app, 'Contents', 'Developer')])
+          PY
+          xcodebuild -version
+
+      - name: 安装前端依赖
+        run: npm --prefix app ci
+
+      - name: 生成 iOS 原生工程（含 CocoaPods）
+        working-directory: app
+        run: npx expo prebuild --platform ios --clean
+
+      - name: 编译未签名 .app
+        id: xcodebuild
+        env:
+          CONFIG: ${{ inputs.configuration || 'Release' }}
+        run: |
+          set -euo pipefail
+          cd app
+
+          WORKSPACE=$(find ios -maxdepth 1 -name '*.xcworkspace' -print | head -n 1)
+          if [ -z "$WORKSPACE" ]; then
+            echo "::error::未在 app/ios 下找到 .xcworkspace"
+            exit 1
+          fi
+
+          SCHEME=$(WORKSPACE="$WORKSPACE" python3 - <<'PY'
+          import json, os, subprocess, sys
+          out = subprocess.check_output(['xcodebuild', '-list', '-json', '-workspace', os.environ['WORKSPACE']])
+          schemes = json.loads(out).get('workspace', {}).get('schemes', [])
+          if not schemes:
+              sys.exit('未找到任何 scheme')
+          app_schemes = [s for s in schemes if not s.startswith('Pods-')]
+          print(app_schemes[0] if app_schemes else schemes[0])
+          PY
+          )
+
+          echo "Workspace: $WORKSPACE"
+          echo "Scheme:    $SCHEME"
+          echo "Config:    $CONFIG"
+
+          xcodebuild \
+            -workspace "$WORKSPACE" \
+            -scheme "$SCHEME" \
+            -configuration "$CONFIG" \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath ios/build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            EXPANDED_CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            PROVISIONING_PROFILE_SPECIFIER="" \
+            build
+
+          APP_DIR=$(find "ios/build/Build/Products/${CONFIG}-iphoneos" -maxdepth 1 -name '*.app' -print | head -n 1)
+          if [ -z "$APP_DIR" ]; then
+            echo "::error::未找到编译产物 .app"
+            exit 1
+          fi
+          echo "APP_DIR=app/$APP_DIR" >> "$GITHUB_OUTPUT"
+          echo "CONFIG=$CONFIG" >> "$GITHUB_OUTPUT"
+
+      - name: 打包并校验未签名 .ipa
+        id: pack
+        env:
+          APP_DIR: ${{ steps.xcodebuild.outputs.APP_DIR }}
+          CONFIG: ${{ steps.xcodebuild.outputs.CONFIG }}
+        run: |
+          set -euo pipefail
+          STAGE_DIR="$RUNNER_TEMP/ipa-stage"
+          rm -rf "$STAGE_DIR"
+          mkdir -p "$STAGE_DIR/Payload"
+          cp -R "$APP_DIR" "$STAGE_DIR/Payload/"
+
+          IPA_NAME="MailAssistant-${CONFIG}-unsigned.ipa"
+          IPA_PATH="$GITHUB_WORKSPACE/$IPA_NAME"
+          rm -f "$IPA_PATH"
+
+          (cd "$STAGE_DIR" && zip -qry "$IPA_PATH" Payload)
+
+          echo "检查 IPA 关键文件:"
+          unzip -l "$IPA_PATH" | grep -E 'Payload/[^/]+\.app/(Info\.plist|main\.jsbundle)$' || true
+
+          if ! unzip -l "$IPA_PATH" | grep -qE 'Payload/[^/]+\.app/Info\.plist$'; then
+            echo "::error::IPA 中缺少 Info.plist"
+            exit 1
+          fi
+          if [ "$CONFIG" = "Release" ] && ! unzip -l "$IPA_PATH" | grep -qE 'Payload/[^/]+\.app/main\.jsbundle$'; then
+            echo "::warning::Release IPA 中未检测到 main.jsbundle，请确认 Expo/RN JS 打包步骤是否正常执行"
+          fi
+
+          echo "产物大小与 SHA-256:"
+          ls -lh "$IPA_PATH"
+          shasum -a 256 "$IPA_PATH"
+          echo "IPA_NAME=$IPA_NAME" >> "$GITHUB_OUTPUT"
+
+      - name: 上传 IPA 产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: MailAssistant-ios-unsigned-ipa
+          path: ${{ steps.pack.outputs.IPA_NAME }}
+          retention-days: 30
+          if-no-files-found: error
